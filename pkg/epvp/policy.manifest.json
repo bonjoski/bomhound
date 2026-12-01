@@ -1,0 +1,73 @@
+{
+  "$schema": "https://bonjoski.dev/schemas/ppms-v1.json",
+  "manifest_version": "1.0",
+  "epvp_version": "1.0",
+  "tool": "bomhound",
+  "display_name": "Bomhound CycloneDX SBOM & License Attribution",
+  "version": "0.3.2",
+  "description": "CycloneDX SBOM generator, legal license attribution verifier, and vanity-domain provenance resolver.",
+  "category": "supply_chain",
+  "documentation_url": "https://github.com/bonjoski/bomhound/blob/main/README.md",
+  "schema": {
+    "type": "object",
+    "required": ["require_copyright_notice", "strict_license_attribution"],
+    "additionalProperties": false,
+    "properties": {
+      "require_copyright_notice": {
+        "type": "boolean",
+        "default": true,
+        "description": "Require copyright notices on all attributed SBOM components",
+        "merge_strategy": "fail_closed_or",
+        "ui": { "widget": "checkbox", "label": "Require Copyright Notice" }
+      },
+      "strict_license_attribution": {
+        "type": "boolean",
+        "default": true,
+        "description": "Fail closed on unidentified or unverified SPDX dependency licenses",
+        "merge_strategy": "fail_closed_or",
+        "ui": { "widget": "checkbox", "label": "Strict License Attribution" }
+      },
+      "disallowed_licenses": {
+        "type": "array",
+        "items": { "type": "string" },
+        "default": ["AGPL-3.0-only", "GPL-3.0-only", "SSPL-1.0"],
+        "description": "SPDX license identifiers blocked from dependency graphs",
+        "merge_strategy": "union",
+        "ui": { "widget": "tag_list", "label": "Disallowed Licenses" }
+      },
+      "resolve_vanity_domains": {
+        "type": "boolean",
+        "default": true,
+        "description": "Resolve Go/package vanity import paths to canonical VCS repositories",
+        "merge_strategy": "fail_closed_and",
+        "ui": { "widget": "checkbox", "label": "Resolve Vanity Domains" }
+      },
+      "offline_license_cache": {
+        "type": "boolean",
+        "default": true,
+        "description": "Use local offline SPDX license cache to avoid external lookups",
+        "merge_strategy": "fail_closed_or",
+        "ui": { "widget": "checkbox", "label": "Offline License Cache" }
+      },
+      "max_redirect_hops": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 10,
+        "default": 3,
+        "description": "Maximum HTTP redirect hops permitted during vanity-domain resolution",
+        "merge_strategy": "min",
+        "ui": { "widget": "number", "label": "Max Redirect Hops" }
+      }
+    }
+  },
+  "defaults": {
+    "baseline": {
+      "require_copyright_notice": true,
+      "strict_license_attribution": true,
+      "disallowed_licenses": ["AGPL-3.0-only", "GPL-3.0-only", "SSPL-1.0"],
+      "resolve_vanity_domains": true,
+      "offline_license_cache": true,
+      "max_redirect_hops": 3
+    }
+  }
+}

@@ -261,3 +261,17 @@ soulcaster verify --attestation bomhound.intoto.jsonl bin/bomhound
 ## License
 
 This project is licensed under the Apache 2.0 License. See [LICENSE](LICENSE) for details.
+
+---
+
+## Policy Manifest (`PPMS v1`) & Delegated Validation (`EPVP v1`)
+
+Inspect `bomhound`'s canonical JSON policy manifest ([`policy.manifest.json`](policy.manifest.json)) or validate policy blocks fail-closed over `stdin` (zero `argv` secret leakage, zero interactive prompts):
+
+```bash
+# Emit canonical PPMS v1 policy manifest JSON
+bomhound policy manifest
+
+# Validate an EPVP v1 policy envelope via stdin (exits 0 if valid, 1 if invalid)
+echo '{"protocol_version":"1.0","tool":"bomhound","policy":{"require_copyright_notice":true,"strict_license_attribution":true}}' | bomhound policy validate --stdin
+```
