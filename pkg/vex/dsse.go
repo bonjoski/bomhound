@@ -2,23 +2,22 @@ package vex
 
 import (
 	"bufio"
-	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/rand"
-	"crypto/sha256"
-	"crypto/subtle"
-	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
+
+	"github.com/bonjoski/bomhound/pkg/pqc"
 )
 
 const (
@@ -31,18 +30,23 @@ const (
 	// OpenVEXPredicateType is the OpenVEX v0.2.0 predicateType URI for in-toto statements.
 	OpenVEXPredicateType = "https://openvex.dev/ns/v0.2.0"
 
-	maxKeyFileBytes = 64 << 10 // 64 KiB
-	maxVEXDSSEBytes = 32 << 20 // 32 MiB
-	maxSocketResp   = 1 << 20  // 1 MiB
-	socketTimeout   = 10 * time.Second
+	maxVEXDSSEBytes   = 32 << 20  // 32 MiB
+	maxDSSESignatures = 16        // Cap signature entries per DSSE envelope to prevent CPU amplification
+	maxSocketResp     = 128 << 10 // 128 KiB bounded UDS response cap
+	socketTimeout     = 10 * time.Second
 )
+
+var locksmithSessionIDRe = regexp.MustCompile(`^sess_[0-9A-Za-z_-]{4,64}$`)
 
 var (
 	// ErrDSSEInvalidSignature indicates cryptographic verification of a DSSE envelope failed.
-	ErrDSSEInvalidSignature = errors.New("DSSE Ed25519 signature verification failed")
+	ErrDSSEInvalidSignature = errors.New("DSSE signature verification failed")
 
-	// ErrSubjectDigestMismatch indicates the attested subject SHA-256 does not match the expected binary digest.
-	ErrSubjectDigestMismatch = errors.New("in-toto subject SHA-256 digest mismatch")
+	// ErrSubjectDigestMismatch indicates the attested subject digests do not match the expected binary digests.
+	ErrSubjectDigestMismatch = errors.New("in-toto subject digest mismatch")
+
+	// ErrLegacyAlgorithmRejected indicates a legacy Ed25519 signature or SHA-256-only digest was blocked in strict CNSA 2.0 mode.
+	ErrLegacyAlgorithmRejected = pqc.ErrLegacyRejectedStrict
 )
 
 // DigestSet maps cryptographic hash algorithms to lowercase hex digests.
@@ -75,12 +79,20 @@ type DSSEEnvelope struct {
 	Signatures  []DSSESignature `json:"signatures"`
 }
 
-// SignedVEXOptions configures DSSE signing for an OpenVEX document.
+// SignedVEXOptions configures CNSA 2.0 ML-DSA-87 DSSE signing for an OpenVEX document.
 type SignedVEXOptions struct {
-	ArtifactPath    string             // Binary whose SHA-256 binds in-toto subject[0]
-	LocksmithSocket string             // Optional LOCKSMITH_SOCKET for Ed25519 DSSE signing
-	OfflineKeyPath  string             // Optional local Ed25519 private key file/PEM/hex/base64
-	PrivateKey      ed25519.PrivateKey // Optional in-memory Ed25519 private key
+	ArtifactPath       string            // Binary whose dual SHA-512 + SHA-256 digests bind in-toto subject[0]
+	LocksmithSocket    string            // Optional LOCKSMITH_SOCKET for ML-DSA-87 DSSE signing
+	LocksmithSessionID string            // Optional session_id for Locksmith UDS sign_dsse (falls back to LOCKSMITH_SESSION_ID)
+	OfflineKeyPath     string            // Optional local ML-DSA-87 private key file/PEM/seed
+	PrivateKey         *mldsa.PrivateKey // Optional in-memory ML-DSA-87 private key
+}
+
+// VerifyVEXOptions configures DSSE OpenVEX verification with CNSA 2.0 policy controls.
+type VerifyVEXOptions struct {
+	PublicKey       pqc.VerifyingKey // Trusted ML-DSA-87 (primary) or legacy Ed25519 (transition) public key
+	ExpectedDigests pqc.DualDigests  // Expected artifact SHA-512 and/or SHA-256 digests
+	CNSA2Strict     bool             // Reject legacy Ed25519 signatures and SHA-256-only subjects
 }
 
 // ComputePAE constructs the DSSEv1 Pre-Authentication Encoding byte slice:
@@ -93,70 +105,64 @@ func ComputePAE(payloadType string, payload []byte) []byte {
 	return out
 }
 
-// KeyIDForPublicKey computes a deterministic 128-bit lowercase hex key identifier for an Ed25519 public key.
-func KeyIDForPublicKey(pub ed25519.PublicKey) string {
-	sum := sha256.Sum256(pub)
-	return hex.EncodeToString(sum[:16])
+// KeyIDForPublicKey computes a deterministic 128-bit lowercase hex SHA-512 key identifier.
+func KeyIDForPublicKey(pub pqc.VerifyingKey) string {
+	return pub.KeyID()
 }
 
-// HashFileSHA256 computes the lowercase hex SHA-256 digest of a regular file, refusing symlinks.
+// HashFileDual computes paired SHA-512 and SHA-256 hex digests of a regular non-symlink file.
+func HashFileDual(path string) (pqc.DualDigests, error) {
+	return pqc.HashFileDual(path)
+}
+
+// HashFileSHA512 computes the lowercase hex SHA-512 digest of a regular non-symlink file.
+func HashFileSHA512(path string) (string, error) {
+	d, err := pqc.HashFileDual(path)
+	if err != nil {
+		return "", err
+	}
+	return d.SHA512, nil
+}
+
+// HashFileSHA256 computes the lowercase hex SHA-256 interop digest of a regular non-symlink file.
 func HashFileSHA256(path string) (string, error) {
-	if strings.TrimSpace(path) == "" {
-		return "", errors.New("artifact path cannot be empty")
-	}
-	cleaned := filepath.Clean(path)
-	fi, err := os.Lstat(cleaned)
+	d, err := pqc.HashFileDual(path)
 	if err != nil {
-		return "", fmt.Errorf("stat artifact %q: %w", cleaned, err)
+		return "", err
 	}
-	if fi.Mode()&os.ModeSymlink != 0 {
-		return "", fmt.Errorf("refusing to hash symlink artifact %q", cleaned)
-	}
-	if !fi.Mode().IsRegular() {
-		return "", fmt.Errorf("artifact %q is not a regular file", cleaned)
-	}
-
-	f, err := os.Open(cleaned)
-	if err != nil {
-		return "", fmt.Errorf("open artifact %q: %w", cleaned, err)
-	}
-	defer f.Close()
-
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", fmt.Errorf("hash artifact %q: %w", cleaned, err)
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
+	return d.SHA256, nil
 }
 
-// SignOpenVEX wraps doc inside an in-toto v1.0 Statement whose Subject[0] binds
-// exact SHA-256 of ArtifactPath, then signs the DSSE v1 envelope.
+// SignOpenVEX wraps doc inside an in-toto v1.0 Statement whose Subject[0] binds dual
+// SHA-512 + SHA-256 digests of ArtifactPath, then signs the DSSE v1 envelope with ML-DSA-87.
 func SignOpenVEX(doc *OpenVEXDocument, opts SignedVEXOptions) ([]byte, error) {
 	dsseBytes, _, err := SignOpenVEXWithKey(doc, opts)
 	return dsseBytes, err
 }
 
-// SignOpenVEXWithKey performs the same DSSE signing as SignOpenVEX and also returns
-// the Ed25519 public key corresponding to the signing key (useful for ephemeral offline keys).
-func SignOpenVEXWithKey(doc *OpenVEXDocument, opts SignedVEXOptions) ([]byte, ed25519.PublicKey, error) {
+// SignOpenVEXWithKey performs ML-DSA-87 DSSE signing and also returns the verifying public key.
+func SignOpenVEXWithKey(doc *OpenVEXDocument, opts SignedVEXOptions) ([]byte, pqc.VerifyingKey, error) {
 	if doc == nil {
-		return nil, nil, errors.New("cannot sign nil OpenVEX document")
+		return nil, pqc.VerifyingKey{}, errors.New("cannot sign nil OpenVEX document")
 	}
 	if strings.TrimSpace(opts.ArtifactPath) == "" {
-		return nil, nil, errors.New("ArtifactPath is required to bind OpenVEX in-toto subject")
+		return nil, pqc.VerifyingKey{}, errors.New("ArtifactPath is required to bind OpenVEX in-toto subject")
 	}
 
-	digestHex, err := HashFileSHA256(opts.ArtifactPath)
+	digests, err := pqc.HashFileDual(opts.ArtifactPath)
 	if err != nil {
-		return nil, nil, err
+		return nil, pqc.VerifyingKey{}, err
 	}
 
 	stmt := &InTotoVEXStatement{
 		Type: InTotoStatementTypeV1,
 		Subject: []ResourceDescriptor{
 			{
-				Name:   filepath.Base(filepath.Clean(opts.ArtifactPath)),
-				Digest: DigestSet{"sha256": digestHex},
+				Name: filepath.Base(filepath.Clean(opts.ArtifactPath)),
+				Digest: DigestSet{
+					"sha512": digests.SHA512,
+					"sha256": digests.SHA256,
+				},
 			},
 		},
 		PredicateType: OpenVEXPredicateType,
@@ -165,7 +171,7 @@ func SignOpenVEXWithKey(doc *OpenVEXDocument, opts SignedVEXOptions) ([]byte, ed
 
 	payloadBytes, err := json.Marshal(stmt)
 	if err != nil {
-		return nil, nil, fmt.Errorf("marshal in-toto OpenVEX statement: %w", err)
+		return nil, pqc.VerifyingKey{}, fmt.Errorf("marshal in-toto OpenVEX statement: %w", err)
 	}
 
 	pae := ComputePAE(DSSEPayloadTypeInToto, payloadBytes)
@@ -173,44 +179,69 @@ func SignOpenVEXWithKey(doc *OpenVEXDocument, opts SignedVEXOptions) ([]byte, ed
 	var (
 		sigBytes []byte
 		keyID    string
-		pubKey   ed25519.PublicKey
+		pubKey   pqc.VerifyingKey
 	)
 
 	switch {
-	case len(opts.PrivateKey) > 0:
-		if len(opts.PrivateKey) != ed25519.PrivateKeySize {
-			return nil, nil, fmt.Errorf("invalid Ed25519 private key length: got %d, want %d", len(opts.PrivateKey), ed25519.PrivateKeySize)
+	case opts.PrivateKey != nil:
+		vk, err := pqc.VerifyingKeyFromMLDSA87(opts.PrivateKey.PublicKey())
+		if err != nil {
+			return nil, pqc.VerifyingKey{}, err
 		}
-		pubKey = opts.PrivateKey.Public().(ed25519.PublicKey)
-		keyID = KeyIDForPublicKey(pubKey)
-		sigBytes = ed25519.Sign(opts.PrivateKey, pae)
+		sig, err := pqc.SignMLDSA87(opts.PrivateKey, pae)
+		if err != nil {
+			return nil, pqc.VerifyingKey{}, err
+		}
+		pubKey = vk
+		keyID = vk.KeyID()
+		sigBytes = sig
 
 	case strings.TrimSpace(opts.OfflineKeyPath) != "":
-		priv, err := ParseEd25519PrivateKey(opts.OfflineKeyPath)
+		priv, err := pqc.ParseMLDSA87PrivateKeyFile(opts.OfflineKeyPath)
 		if err != nil {
-			return nil, nil, fmt.Errorf("load offline Ed25519 private key: %w", err)
+			return nil, pqc.VerifyingKey{}, fmt.Errorf("load offline ML-DSA-87 private key: %w", err)
 		}
-		pubKey = priv.Public().(ed25519.PublicKey)
-		keyID = KeyIDForPublicKey(pubKey)
-		sigBytes = ed25519.Sign(priv, pae)
+		vk, err := pqc.VerifyingKeyFromMLDSA87(priv.PublicKey())
+		if err != nil {
+			return nil, pqc.VerifyingKey{}, err
+		}
+		sig, err := pqc.SignMLDSA87(priv, pae)
+		if err != nil {
+			return nil, pqc.VerifyingKey{}, err
+		}
+		pubKey = vk
+		keyID = vk.KeyID()
+		sigBytes = sig
 
 	case strings.TrimSpace(opts.LocksmithSocket) != "":
-		sig, kid, pub, err := signViaLocksmithSocket(opts.LocksmithSocket, DSSEPayloadTypeInToto, payloadBytes, pae)
+		sessionID := strings.TrimSpace(opts.LocksmithSessionID)
+		if sessionID == "" {
+			sessionID = strings.TrimSpace(os.Getenv("LOCKSMITH_SESSION_ID"))
+		}
+		sig, kid, pub, err := signViaLocksmithSocket(opts.LocksmithSocket, sessionID, pae)
 		if err != nil {
-			return nil, nil, fmt.Errorf("sign via locksmith socket: %w", err)
+			return nil, pqc.VerifyingKey{}, fmt.Errorf("sign via locksmith socket: %w", err)
 		}
 		sigBytes = sig
 		keyID = kid
 		pubKey = pub
 
 	default:
-		pub, priv, err := ed25519.GenerateKey(rand.Reader)
+		priv, err := pqc.GenerateMLDSA87()
 		if err != nil {
-			return nil, nil, fmt.Errorf("generate ephemeral Ed25519 keypair: %w", err)
+			return nil, pqc.VerifyingKey{}, fmt.Errorf("generate ephemeral ML-DSA-87 keypair: %w", err)
 		}
-		pubKey = pub
-		keyID = KeyIDForPublicKey(pub)
-		sigBytes = ed25519.Sign(priv, pae)
+		vk, err := pqc.VerifyingKeyFromMLDSA87(priv.PublicKey())
+		if err != nil {
+			return nil, pqc.VerifyingKey{}, err
+		}
+		sig, err := pqc.SignMLDSA87(priv, pae)
+		if err != nil {
+			return nil, pqc.VerifyingKey{}, err
+		}
+		pubKey = vk
+		keyID = vk.KeyID()
+		sigBytes = sig
 	}
 
 	env := &DSSEEnvelope{
@@ -226,27 +257,35 @@ func SignOpenVEXWithKey(doc *OpenVEXDocument, opts SignedVEXOptions) ([]byte, ed
 
 	envBytes, err := json.MarshalIndent(env, "", "  ")
 	if err != nil {
-		return nil, nil, fmt.Errorf("marshal DSSE envelope: %w", err)
+		return nil, pqc.VerifyingKey{}, fmt.Errorf("marshal DSSE envelope: %w", err)
 	}
 	return append(envBytes, '\n'), pubKey, nil
 }
 
-// VerifySignedOpenVEX verifies a DSSE v1 Ed25519 envelope wrapping an in-toto v1.0 OpenVEX
-// statement and enforces exact SHA-256 subject-digest binding against expectedArtifactSHA256.
-func VerifySignedOpenVEX(dsseBytes []byte, pubKey ed25519.PublicKey, expectedArtifactSHA256 string) (*InTotoVEXStatement, error) {
+// VerifySignedOpenVEX verifies a DSSE v1 envelope wrapping an in-toto v1.0 OpenVEX
+// statement and enforces fail-closed multi-digest AND subject binding against expectedDigests.
+func VerifySignedOpenVEX(dsseBytes []byte, pubKey pqc.VerifyingKey, expectedDigests pqc.DualDigests) (*InTotoVEXStatement, error) {
+	return VerifySignedOpenVEXWithOptions(dsseBytes, VerifyVEXOptions{
+		PublicKey:       pubKey,
+		ExpectedDigests: expectedDigests,
+		CNSA2Strict:     pqc.IsCNSA2Strict(),
+	})
+}
+
+// VerifySignedOpenVEXWithOptions verifies a DSSE v1 envelope with explicit CNSA 2.0 strictness controls.
+func VerifySignedOpenVEXWithOptions(dsseBytes []byte, opts VerifyVEXOptions) (*InTotoVEXStatement, error) {
 	if len(dsseBytes) == 0 {
 		return nil, fmt.Errorf("%w: empty DSSE input", ErrDSSEInvalidSignature)
 	}
 	if len(dsseBytes) > maxVEXDSSEBytes {
 		return nil, fmt.Errorf("DSSE OpenVEX exceeds maximum allowed size (%d bytes)", maxVEXDSSEBytes)
 	}
-	if len(pubKey) != ed25519.PublicKeySize {
-		return nil, fmt.Errorf("%w: valid Ed25519 public key required", ErrDSSEInvalidSignature)
+	if err := opts.PublicKey.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrDSSEInvalidSignature, err)
 	}
-
-	expectedNorm := strings.ToLower(strings.TrimSpace(expectedArtifactSHA256))
-	if !isValidSHA256Hex(expectedNorm) {
-		return nil, fmt.Errorf("%w: expectedArtifactSHA256 must be a valid 64-char hex SHA-256 digest", ErrSubjectDigestMismatch)
+	strict := opts.CNSA2Strict || pqc.IsCNSA2Strict()
+	if strict && opts.PublicKey.Algorithm() == pqc.AlgEd25519 {
+		return nil, fmt.Errorf("%w: %w", ErrDSSEInvalidSignature, pqc.ErrLegacyRejectedStrict)
 	}
 
 	var env DSSEEnvelope
@@ -265,8 +304,11 @@ func VerifySignedOpenVEX(dsseBytes []byte, pubKey ed25519.PublicKey, expectedArt
 	if len(env.Signatures) == 0 {
 		return nil, fmt.Errorf("%w: DSSE envelope contains zero signatures", ErrDSSEInvalidSignature)
 	}
+	if len(env.Signatures) > maxDSSESignatures {
+		return nil, fmt.Errorf("%w: DSSE envelope exceeds maximum signature count (%d)", ErrDSSEInvalidSignature, maxDSSESignatures)
+	}
 
-	payloadBytes, err := decodeBase64Flexible(env.Payload)
+	payloadBytes, err := pqc.DecodeBase64Flexible(env.Payload)
 	if err != nil {
 		return nil, fmt.Errorf("%w: decode base64 payload: %v", ErrDSSEInvalidSignature, err)
 	}
@@ -276,17 +318,23 @@ func VerifySignedOpenVEX(dsseBytes []byte, pubKey ed25519.PublicKey, expectedArt
 
 	pae := ComputePAE(env.PayloadType, payloadBytes)
 	verified := false
+	var lastStrictErr error
 	for _, entry := range env.Signatures {
-		sigBytes, err := decodeBase64Flexible(entry.Sig)
-		if err != nil || len(sigBytes) != ed25519.SignatureSize {
+		sigBytes, err := pqc.DecodeBase64Flexible(entry.Sig)
+		if err != nil {
 			continue
 		}
-		if ed25519.Verify(pubKey, pae, sigBytes) {
+		if err := opts.PublicKey.Verify(pae, sigBytes, strict); err == nil {
 			verified = true
 			break
+		} else if errors.Is(err, pqc.ErrLegacyRejectedStrict) || errors.Is(err, pqc.ErrFIPSModuleIncompatible) {
+			lastStrictErr = err
 		}
 	}
 	if !verified {
+		if lastStrictErr != nil {
+			return nil, fmt.Errorf("%w: %w", ErrDSSEInvalidSignature, lastStrictErr)
+		}
 		return nil, ErrDSSEInvalidSignature
 	}
 
@@ -295,7 +343,7 @@ func VerifySignedOpenVEX(dsseBytes []byte, pubKey ed25519.PublicKey, expectedArt
 		return nil, err
 	}
 
-	if err := VerifyVEXSubjectDigest(stmt, expectedNorm); err != nil {
+	if err := VerifyVEXSubjectDigest(stmt, opts.ExpectedDigests, strict); err != nil {
 		return nil, err
 	}
 	return stmt, nil
@@ -326,9 +374,8 @@ func ParseInTotoVEXStatement(payload []byte) (*InTotoVEXStatement, error) {
 		if strings.TrimSpace(s.Name) == "" {
 			return nil, fmt.Errorf("subject[%d] name is required", i)
 		}
-		dig := strings.ToLower(strings.TrimSpace(s.Digest["sha256"]))
-		if !isValidSHA256Hex(dig) {
-			return nil, fmt.Errorf("subject[%d] %q has missing or invalid sha256 digest", i, s.Name)
+		if err := pqc.ValidateDigestSetFormat(s.Digest); err != nil {
+			return nil, fmt.Errorf("subject[%d] %q has missing or invalid digest: %w", i, s.Name, err)
 		}
 	}
 	return &stmt, nil
@@ -342,7 +389,7 @@ func ParseUnverifiedDSSEVEX(data []byte) (*InTotoVEXStatement, []byte, error) {
 	}
 	var env DSSEEnvelope
 	if err := json.Unmarshal(data, &env); err == nil && env.PayloadType == DSSEPayloadTypeInToto && env.Payload != "" {
-		payloadBytes, err := decodeBase64Flexible(env.Payload)
+		payloadBytes, err := pqc.DecodeBase64Flexible(env.Payload)
 		if err != nil {
 			return nil, nil, fmt.Errorf("decode DSSE VEX payload: %w", err)
 		}
@@ -360,262 +407,171 @@ func ParseUnverifiedDSSEVEX(data []byte) (*InTotoVEXStatement, []byte, error) {
 	return stmt, data, nil
 }
 
-// VerifyVEXSubjectDigest checks that stmt.Subject[0].Digest["sha256"] matches expectedSHA256 in constant time.
-func VerifyVEXSubjectDigest(stmt *InTotoVEXStatement, expectedSHA256 string) error {
+// VerifyVEXSubjectDigest performs fail-closed multi-digest AND verification of stmt.Subject[0].Digest
+// against expected. Every present digest (sha512 and/or sha256) MUST match expected in constant time.
+func VerifyVEXSubjectDigest(stmt *InTotoVEXStatement, expected pqc.DualDigests, strict bool) error {
 	if stmt == nil || len(stmt.Subject) == 0 {
 		return fmt.Errorf("%w: missing subject", ErrSubjectDigestMismatch)
 	}
-	expected := strings.ToLower(strings.TrimSpace(expectedSHA256))
-	if !isValidSHA256Hex(expected) {
-		return fmt.Errorf("%w: invalid expected sha256", ErrSubjectDigestMismatch)
-	}
-	actual := strings.ToLower(strings.TrimSpace(stmt.Subject[0].Digest["sha256"]))
-	if subtle.ConstantTimeCompare([]byte(actual), []byte(expected)) != 1 {
-		return fmt.Errorf("%w: VEX subject digest %s != expected %s", ErrSubjectDigestMismatch, actual, expected)
+	if err := pqc.VerifyDigestSet(stmt.Subject[0].Digest, expected, strict); err != nil {
+		if errors.Is(err, pqc.ErrLegacyRejectedStrict) {
+			return fmt.Errorf("%w: %w", ErrSubjectDigestMismatch, err)
+		}
+		return fmt.Errorf("%w: %v", ErrSubjectDigestMismatch, err)
 	}
 	return nil
 }
 
 type locksmithSignRequest struct {
-	Action      string `json:"action"`
-	PayloadType string `json:"payload_type"`
-	PayloadB64  string `json:"payload_b64"`
-	PAEB64      string `json:"pae_b64"`
+	Version   string `json:"version"`
+	Action    string `json:"action"`
+	SessionID string `json:"session_id"`
+	PAEB64    string `json:"pae_b64"`
 }
 
 type locksmithSignResponse struct {
+	Status       string `json:"status,omitempty"`
 	KeyID        string `json:"keyid,omitempty"`
 	SigB64       string `json:"sig_b64,omitempty"`
+	PubKeyB64    string `json:"pubkey_b64,omitempty"`
 	PublicKeyPEM string `json:"public_key_pem,omitempty"`
 	Error        string `json:"error,omitempty"`
 }
 
-func signViaLocksmithSocket(socketPath, payloadType string, payload, pae []byte) ([]byte, string, ed25519.PublicKey, error) {
+func resolveLocksmithSessionID(sessionID string) (string, error) {
+	if sessionID != "" {
+		if !locksmithSessionIDRe.MatchString(sessionID) {
+			return "", fmt.Errorf("invalid Locksmith session_id %q (must match %s)", sessionID, locksmithSessionIDRe.String())
+		}
+		return sessionID, nil
+	}
+	var rnd [8]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return "", fmt.Errorf("generate Locksmith session_id: %w", err)
+	}
+	return "sess_bomhound_" + hex.EncodeToString(rnd[:]), nil
+}
+
+func signViaLocksmithSocket(socketPath, sessionID string, pae []byte) ([]byte, string, pqc.VerifyingKey, error) {
+	resolvedSession, err := resolveLocksmithSessionID(sessionID)
+	if err != nil {
+		return nil, "", pqc.VerifyingKey{}, err
+	}
+
 	conn, err := net.DialTimeout("unix", socketPath, socketTimeout)
 	if err != nil {
-		return nil, "", nil, fmt.Errorf("dial unix socket %q: %w", socketPath, err)
+		return nil, "", pqc.VerifyingKey{}, fmt.Errorf("dial unix socket %q: %w", socketPath, err)
 	}
 	defer conn.Close()
 
 	if err := conn.SetDeadline(time.Now().Add(socketTimeout)); err != nil {
-		return nil, "", nil, fmt.Errorf("set socket deadline: %w", err)
+		return nil, "", pqc.VerifyingKey{}, fmt.Errorf("set socket deadline: %w", err)
 	}
 
 	req := locksmithSignRequest{
-		Action:      "sign_dsse",
-		PayloadType: payloadType,
-		PayloadB64:  base64.StdEncoding.EncodeToString(payload),
-		PAEB64:      base64.StdEncoding.EncodeToString(pae),
+		Version:   "1.0",
+		Action:    "sign_dsse",
+		SessionID: resolvedSession,
+		PAEB64:    base64.StdEncoding.EncodeToString(pae),
 	}
 	reqBytes, err := json.Marshal(req)
 	if err != nil {
-		return nil, "", nil, fmt.Errorf("marshal locksmith request: %w", err)
+		return nil, "", pqc.VerifyingKey{}, fmt.Errorf("marshal locksmith request: %w", err)
 	}
 	reqBytes = append(reqBytes, '\n')
 	if _, err := conn.Write(reqBytes); err != nil {
-		return nil, "", nil, fmt.Errorf("write locksmith request: %w", err)
+		return nil, "", pqc.VerifyingKey{}, fmt.Errorf("write locksmith request: %w", err)
 	}
 
 	reader := bufio.NewReader(io.LimitReader(conn, maxSocketResp))
 	line, err := reader.ReadBytes('\n')
 	if err != nil && !errors.Is(err, io.EOF) {
-		return nil, "", nil, fmt.Errorf("read locksmith response: %w", err)
+		return nil, "", pqc.VerifyingKey{}, fmt.Errorf("read locksmith response: %w", err)
 	}
 	if len(line) == 0 {
-		return nil, "", nil, errors.New("empty response from locksmith socket")
+		return nil, "", pqc.VerifyingKey{}, errors.New("empty response from locksmith socket")
 	}
 
 	var resp locksmithSignResponse
 	if err := json.Unmarshal(line, &resp); err != nil {
-		return nil, "", nil, fmt.Errorf("unmarshal locksmith response: %w", err)
+		return nil, "", pqc.VerifyingKey{}, fmt.Errorf("unmarshal locksmith response: %w", err)
 	}
 	if resp.Error != "" {
-		return nil, "", nil, fmt.Errorf("locksmith error: %s", resp.Error)
+		return nil, "", pqc.VerifyingKey{}, fmt.Errorf("locksmith error: %s", resp.Error)
+	}
+	if status := strings.ToUpper(strings.TrimSpace(resp.Status)); status != "" && status != "GRANTED" && status != "OK" {
+		return nil, "", pqc.VerifyingKey{}, fmt.Errorf("locksmith rejected sign_dsse with status %q", resp.Status)
 	}
 
-	sigBytes, err := decodeBase64Flexible(resp.SigB64)
-	if err != nil || len(sigBytes) != ed25519.SignatureSize {
-		return nil, "", nil, errors.New("invalid Ed25519 signature returned by locksmith")
+	sigBytes, err := pqc.DecodeBase64Flexible(resp.SigB64)
+	if err != nil || len(sigBytes) != pqc.MLDSA87SignatureSize {
+		return nil, "", pqc.VerifyingKey{}, fmt.Errorf("invalid ML-DSA-87 signature returned by locksmith (got %d bytes, want %d)", len(sigBytes), pqc.MLDSA87SignatureSize)
 	}
 
-	var pub ed25519.PublicKey
-	if strings.TrimSpace(resp.PublicKeyPEM) != "" {
-		parsedPub, err := ParseEd25519PublicKey(resp.PublicKeyPEM)
+	var pub pqc.VerifyingKey
+	switch {
+	case strings.TrimSpace(resp.PubKeyB64) != "":
+		rawPub, err := pqc.DecodeBase64Flexible(strings.TrimSpace(resp.PubKeyB64))
 		if err != nil {
-			return nil, "", nil, fmt.Errorf("parse public key returned by locksmith: %w", err)
+			return nil, "", pqc.VerifyingKey{}, fmt.Errorf("decode pubkey_b64 returned by locksmith: %w", err)
 		}
-		if !ed25519.Verify(parsedPub, pae, sigBytes) {
-			return nil, "", nil, errors.New("locksmith returned signature failing self-verification")
+		mldsaPub, err := pqc.ParseMLDSA87PublicKeyBytes(rawPub)
+		if err != nil {
+			return nil, "", pqc.VerifyingKey{}, fmt.Errorf("parse ML-DSA-87 pubkey_b64 returned by locksmith: %w", err)
+		}
+		pub = pqc.VerifyingKey{MLDSA87: mldsaPub}
+	case strings.TrimSpace(resp.PublicKeyPEM) != "":
+		// Strictly inline-only parsing: NEVER allow an untrusted IPC peer to trigger local filesystem opens.
+		parsedPub, err := pqc.ParseVerifyingKeyInline(resp.PublicKeyPEM)
+		if err != nil {
+			return nil, "", pqc.VerifyingKey{}, fmt.Errorf("parse public_key_pem returned by locksmith: %w", err)
 		}
 		pub = parsedPub
+	default:
+		return nil, "", pqc.VerifyingKey{}, errors.New("locksmith response omitted public key (pubkey_b64 or public_key_pem required for fail-closed self-verification)")
+	}
+
+	if pub.Algorithm() != pqc.AlgMLDSA87 {
+		return nil, "", pqc.VerifyingKey{}, fmt.Errorf("%w: locksmith returned non-ML-DSA-87 public key (%s)", pqc.ErrLegacyRejectedStrict, pub.Algorithm())
+	}
+	if err := pub.Verify(pae, sigBytes, true); err != nil {
+		return nil, "", pqc.VerifyingKey{}, errors.New("locksmith returned ML-DSA-87 signature failing self-verification")
 	}
 
 	keyID := resp.KeyID
-	if keyID == "" && len(pub) == ed25519.PublicKeySize {
-		keyID = KeyIDForPublicKey(pub)
+	if keyID == "" {
+		keyID = pub.KeyID()
 	}
 
 	return sigBytes, keyID, pub, nil
 }
 
-// EncodeEd25519PublicKeyPEM encodes an Ed25519 public key into PKIX PEM format.
-func EncodeEd25519PublicKeyPEM(pub ed25519.PublicKey) ([]byte, error) {
-	if len(pub) != ed25519.PublicKeySize {
-		return nil, fmt.Errorf("invalid Ed25519 public key length: %d", len(pub))
-	}
-	der, err := x509.MarshalPKIXPublicKey(pub)
-	if err != nil {
-		return nil, fmt.Errorf("marshal PKIX public key: %w", err)
-	}
-	return pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}), nil
+// EncodePublicKeyPEM encodes a verifying public key (ML-DSA-87 or legacy Ed25519) into PKIX PEM format.
+func EncodePublicKeyPEM(pub pqc.VerifyingKey) ([]byte, error) {
+	return pqc.EncodeVerifyingKeyPEM(pub)
 }
 
-// EncodeEd25519PrivateKeyPEM encodes an Ed25519 private key into PKCS#8 PEM format.
-func EncodeEd25519PrivateKeyPEM(priv ed25519.PrivateKey) ([]byte, error) {
-	if len(priv) != ed25519.PrivateKeySize {
-		return nil, fmt.Errorf("invalid Ed25519 private key length: %d", len(priv))
-	}
-	der, err := x509.MarshalPKCS8PrivateKey(priv)
-	if err != nil {
-		return nil, fmt.Errorf("marshal PKCS#8 private key: %w", err)
-	}
-	return pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), nil
+// EncodeMLDSA87PublicKeyPEM encodes an ML-DSA-87 public key into PKIX PEM format.
+func EncodeMLDSA87PublicKeyPEM(pub *mldsa.PublicKey) ([]byte, error) {
+	return pqc.EncodeMLDSA87PublicKeyPEM(pub)
 }
 
-// ParseEd25519PrivateKey loads an Ed25519 private key from a file path, PEM block, hex string, or base64 string.
-func ParseEd25519PrivateKey(input string) (ed25519.PrivateKey, error) {
-	raw, err := resolveKeyMaterial(input)
-	if err != nil {
-		return nil, err
-	}
-
-	if strings.Contains(raw, "-----BEGIN") {
-		block, _ := pem.Decode([]byte(raw))
-		if block == nil {
-			return nil, errors.New("invalid PEM block for Ed25519 private key")
-		}
-		parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes)
-		if err != nil {
-			return nil, fmt.Errorf("parse PKCS#8 private key: %w", err)
-		}
-		edPriv, ok := parsed.(ed25519.PrivateKey)
-		if !ok {
-			return nil, fmt.Errorf("PKCS#8 private key is %T, expected ed25519.PrivateKey", parsed)
-		}
-		return edPriv, nil
-	}
-
-	decoded, err := decodeHexOrBase64(raw)
-	if err != nil {
-		return nil, fmt.Errorf("decode Ed25519 private key: %w", err)
-	}
-
-	switch len(decoded) {
-	case ed25519.SeedSize:
-		return ed25519.NewKeyFromSeed(decoded), nil
-	case ed25519.PrivateKeySize:
-		priv := ed25519.NewKeyFromSeed(decoded[:ed25519.SeedSize])
-		if subtle.ConstantTimeCompare(priv, decoded) != 1 {
-			return nil, errors.New("malformed 64-byte Ed25519 private key: public suffix mismatches seed")
-		}
-		return priv, nil
-	default:
-		return nil, fmt.Errorf("unexpected Ed25519 private key length %d (expected 32-byte seed or 64-byte private key)", len(decoded))
-	}
+// EncodeMLDSA87PrivateKeyPEM encodes an ML-DSA-87 private key into PKCS#8 PEM format.
+func EncodeMLDSA87PrivateKeyPEM(priv *mldsa.PrivateKey) ([]byte, error) {
+	return pqc.EncodeMLDSA87PrivateKeyPEM(priv)
 }
 
-// ParseEd25519PublicKey loads an Ed25519 public key from a file path, PEM block, hex string, or base64 string.
-func ParseEd25519PublicKey(input string) (ed25519.PublicKey, error) {
-	raw, err := resolveKeyMaterial(input)
-	if err != nil {
-		return nil, err
-	}
-
-	if strings.Contains(raw, "-----BEGIN") {
-		block, _ := pem.Decode([]byte(raw))
-		if block == nil {
-			return nil, errors.New("invalid PEM block for Ed25519 public key")
-		}
-		parsed, err := x509.ParsePKIXPublicKey(block.Bytes)
-		if err != nil {
-			return nil, fmt.Errorf("parse PKIX public key: %w", err)
-		}
-		edPub, ok := parsed.(ed25519.PublicKey)
-		if !ok {
-			return nil, fmt.Errorf("PKIX public key is %T, expected ed25519.PublicKey", parsed)
-		}
-		return edPub, nil
-	}
-
-	decoded, err := decodeHexOrBase64(raw)
-	if err != nil {
-		return nil, fmt.Errorf("decode Ed25519 public key: %w", err)
-	}
-	if len(decoded) != ed25519.PublicKeySize {
-		return nil, fmt.Errorf("unexpected Ed25519 public key length %d (expected 32 bytes)", len(decoded))
-	}
-	return ed25519.PublicKey(decoded), nil
+// ParseMLDSA87PrivateKey loads an ML-DSA-87 private key from a file path, PEM block, or 32-byte seed.
+func ParseMLDSA87PrivateKey(input string) (*mldsa.PrivateKey, error) {
+	return pqc.ParseMLDSA87PrivateKey(input)
 }
 
-func resolveKeyMaterial(input string) (string, error) {
-	trimmed := strings.TrimSpace(input)
-	if trimmed == "" {
-		return "", errors.New("empty key material")
-	}
-	if !strings.Contains(trimmed, "\n") {
-		if info, err := os.Lstat(trimmed); err == nil {
-			if info.Mode()&os.ModeSymlink != 0 {
-				return "", fmt.Errorf("refusing to load key material from symlink %q", trimmed)
-			}
-			if !info.IsDir() {
-				f, err := os.Open(trimmed)
-				if err != nil {
-					return "", fmt.Errorf("open key file %q: %w", trimmed, err)
-				}
-				defer f.Close()
-				buf, err := io.ReadAll(io.LimitReader(f, maxKeyFileBytes+1))
-				if err != nil {
-					return "", fmt.Errorf("read key file %q: %w", trimmed, err)
-				}
-				if len(buf) > maxKeyFileBytes {
-					return "", fmt.Errorf("key file %q exceeds %d bytes", trimmed, maxKeyFileBytes)
-				}
-				return strings.TrimSpace(string(buf)), nil
-			}
-		}
-	}
-	return trimmed, nil
+// ParseVerifyingKey loads an ML-DSA-87 (primary) or legacy Ed25519 (transition) public key.
+func ParseVerifyingKey(input string) (pqc.VerifyingKey, error) {
+	return pqc.ParseVerifyingKey(input)
 }
 
-func decodeHexOrBase64(s string) ([]byte, error) {
-	if b, err := hex.DecodeString(s); err == nil {
-		return b, nil
-	}
-	return decodeBase64Flexible(s)
-}
-
-func decodeBase64Flexible(s string) ([]byte, error) {
-	if b, err := base64.StdEncoding.DecodeString(s); err == nil {
-		return b, nil
-	}
-	if b, err := base64.RawStdEncoding.DecodeString(s); err == nil {
-		return b, nil
-	}
-	if b, err := base64.URLEncoding.DecodeString(s); err == nil {
-		return b, nil
-	}
-	return base64.RawURLEncoding.DecodeString(s)
-}
-
-func isValidSHA256Hex(s string) bool {
-	if len(s) != 64 {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
-			return false
-		}
-	}
-	return true
+// ParseVerifyingKeyFile loads an ML-DSA-87 or legacy Ed25519 public key strictly from a regular file on disk.
+func ParseVerifyingKeyFile(path string) (pqc.VerifyingKey, error) {
+	return pqc.ParseVerifyingKeyFile(path)
 }

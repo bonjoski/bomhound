@@ -6,13 +6,13 @@ import (
 )
 
 func TestVersion(t *testing.T) {
-	if Version != "0.3.2" && Version != "v0.3.2" {
+	if Version != "0.4.0" && Version != "v0.4.0" {
 		t.Errorf("Unexpected Version: %s", Version)
 	}
 
 	formatted := FormattedVersion()
-	if !strings.HasPrefix(formatted, "v0.3.2") {
-		t.Errorf("Expected FormattedVersion to start with v0.3.2, got: %s", formatted)
+	if !strings.HasPrefix(formatted, "v0.4.0") {
+		t.Errorf("Expected FormattedVersion to start with v0.4.0, got: %s", formatted)
 	}
 
 	// Test with metadata
@@ -24,13 +24,13 @@ func TestVersion(t *testing.T) {
 	GitCommit = "abc1234"
 	BuildDate = "2026-10-28"
 	withMeta := FormattedVersion()
-	if withMeta != "v0.3.2 (abc1234, 2026-10-28)" {
+	if withMeta != "v0.4.0 (abc1234, 2026-10-28)" {
 		t.Errorf("Unexpected FormattedVersion with metadata: %s", withMeta)
 	}
 
 	BuildDate = "unknown"
 	onlyCommit := FormattedVersion()
-	if onlyCommit != "v0.3.2 (abc1234)" {
+	if onlyCommit != "v0.4.0 (abc1234)" {
 		t.Errorf("Unexpected FormattedVersion with commit only: %s", onlyCommit)
 	}
 }

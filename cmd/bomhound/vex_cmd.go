@@ -1,7 +1,6 @@
 package main
 
 import (
-	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -11,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/bonjoski/bomhound/pkg/cra"
+	"github.com/bonjoski/bomhound/pkg/pqc"
 	"github.com/bonjoski/bomhound/pkg/vex"
 )
 
@@ -35,54 +35,60 @@ func runVEX(args []string) int {
 }
 
 func printVEXUsage() {
-	fmt.Println(`bomhound vex — OpenVEX Statement Generator & DSSE Attestation Signer/Verifier
+	fmt.Println(`bomhound vex — OpenVEX Statement Generator & CNSA 2.0 ML-DSA-87 DSSE Attestation Signer/Verifier
 
 Usage:
   bomhound vex --binary <path> --sign [flags]
-  bomhound vex --verify --binary <path> --pubkey <pub.pem> <vex.dsse.json>
+  bomhound vex --verify --binary <path> --pubkey <pub.pem> [--cnsa2-strict] <vex.dsse.json>
   bomhound vex kernel [flags]
 
 Sign / Verify Flags:
-  --sign              Wrap OpenVEX v0.2.0 in an in-toto v1.0 DSSE envelope bound to --binary
-  --verify            Verify a DSSE-signed OpenVEX file against --pubkey and --binary
-  --binary            Path to release binary whose SHA-256 binds in-toto subject[0]
-  --input             Input OpenVEX JSON (for --sign) or DSSE OpenVEX JSON (for --verify)
-  --output            Path to write OpenVEX or DSSE JSON (default: stdout)
-  --key               Path to Ed25519 private key (for --sign) or public key fallback (for --verify)
-  --pubkey            Path to Ed25519 public key (for --verify)
-  --pubkey-out        Path to write signing Ed25519 public key PEM
-  --locksmith-socket  Optional LOCKSMITH_SOCKET path for Ed25519 DSSE signing
-  --product           Product PURL or name (default: pkg:generic/<binary-basename>)
-  --author            OpenVEX author string
+  --sign               Wrap OpenVEX v0.2.0 in an in-toto v1.0 ML-DSA-87 DSSE envelope bound to --binary
+  --verify             Verify a DSSE-signed OpenVEX file against --pubkey and --binary (dual SHA-512+SHA-256)
+  --cnsa2-strict       Reject legacy Ed25519 signatures and SHA-256-only subjects (also BOMHOUND_CNSA2_STRICT=1)
+  --binary             Path to release binary whose dual SHA-512+SHA-256 digests bind in-toto subject[0]
+  --input              Input OpenVEX JSON (for --sign) or DSSE OpenVEX JSON (for --verify)
+  --output             Path to write OpenVEX or DSSE JSON (default: stdout)
+  --key                Path to ML-DSA-87 private key (for --sign) or verifying public key fallback (for --verify)
+  --pubkey             Path to ML-DSA-87 (or legacy Ed25519) public key (for --verify)
+  --pubkey-out         Path to write signing ML-DSA-87 public key PEM
+  --locksmith-socket   Optional LOCKSMITH_SOCKET path for ML-DSA-87 DSSE signing
+  --locksmith-session  Optional LOCKSMITH_SESSION_ID for Locksmith UDS DSSE signing
+  --product            Product PURL or name (default: pkg:generic/<binary-basename>)
+  --author             OpenVEX author string
 
 Kernel Reachability Subcommand (bomhound vex kernel):
-  --kconfig           Path to Linux kernel .config file
-  --elf               Path to uncompressed vmlinux ELF binary (optional)
-  --kallsyms          Path to /proc/kallsyms or symbol dump (optional)
-  --product           Product package URL or name
-  --output            Path to output OpenVEX JSON file (default: stdout)
-  --sign              Optionally wrap & sign the kernel OpenVEX in DSSE (requires --binary)
-  --binary            Release artifact path for DSSE subject binding
-  --key               Optional Ed25519 private key path
-  --pubkey-out        Optional Ed25519 public key PEM output path`)
+  --kconfig            Path to Linux kernel .config file
+  --elf                Path to uncompressed vmlinux ELF binary (optional)
+  --kallsyms           Path to /proc/kallsyms or symbol dump (optional)
+  --product            Product package URL or name
+  --output             Path to output OpenVEX JSON file (default: stdout)
+  --sign               Optionally wrap & sign the kernel OpenVEX in ML-DSA-87 DSSE (requires --binary)
+  --binary             Release artifact path for DSSE subject binding
+  --key                Optional ML-DSA-87 private key path
+  --pubkey-out         Optional ML-DSA-87 public key PEM output path
+  --locksmith-socket   Optional LOCKSMITH_SOCKET path for ML-DSA-87 DSSE signing
+  --locksmith-session  Optional LOCKSMITH_SESSION_ID for Locksmith UDS DSSE signing`)
 }
 
 func runVEXDirect(args []string) int {
 	fs := flag.NewFlagSet("bomhound vex", flag.ContinueOnError)
-	doSign := fs.Bool("sign", false, "Sign OpenVEX v0.2.0 in a DSSE v1 / in-toto v1.0 envelope bound to --binary")
+	doSign := fs.Bool("sign", false, "Sign OpenVEX v0.2.0 in an ML-DSA-87 DSSE v1 / in-toto v1.0 envelope bound to --binary")
 	doVerify := fs.Bool("verify", false, "Verify a DSSE-signed OpenVEX envelope against --pubkey and --binary")
-	binaryPath := fs.String("binary", "", "Path to release binary whose SHA-256 binds in-toto subject")
+	cnsa2Strict := fs.Bool("cnsa2-strict", false, "Reject legacy Ed25519 signatures and SHA-256-only subjects (also BOMHOUND_CNSA2_STRICT=1)")
+	binaryPath := fs.String("binary", "", "Path to release binary whose dual SHA-512+SHA-256 digests bind in-toto subject")
 	inputPath := fs.String("input", "", "Input OpenVEX JSON (for --sign) or DSSE VEX file (for --verify)")
 	outputPath := fs.String("output", "", "Path to output JSON file (default: stdout)")
-	keyPath := fs.String("key", "", "Path to Ed25519 private key (for --sign) or public key (for --verify)")
-	pubkeyPath := fs.String("pubkey", "", "Path to Ed25519 public key (for --verify)")
-	pubkeyOutPath := fs.String("pubkey-out", "", "Path to write Ed25519 public key PEM after signing")
-	locksmithSocket := fs.String("locksmith-socket", "", "Optional LOCKSMITH_SOCKET path for DSSE signing")
+	keyPath := fs.String("key", "", "Path to ML-DSA-87 private key (for --sign) or public key (for --verify)")
+	pubkeyPath := fs.String("pubkey", "", "Path to ML-DSA-87 (or legacy Ed25519) public key (for --verify)")
+	pubkeyOutPath := fs.String("pubkey-out", "", "Path to write ML-DSA-87 public key PEM after signing")
+	locksmithSocket := fs.String("locksmith-socket", "", "Optional LOCKSMITH_SOCKET path for ML-DSA-87 DSSE signing")
+	locksmithSession := fs.String("locksmith-session", "", "Optional LOCKSMITH_SESSION_ID for Locksmith UDS DSSE signing")
 	product := fs.String("product", "", "Product package URL or name")
 	author := fs.String("author", "bomhound-vex / sovereign-agent-security", "OpenVEX document author")
 
 	if err := fs.Parse(reorderFlagsBeforePositional(args, map[string]bool{
-		"sign": true, "verify": true,
+		"sign": true, "verify": true, "cnsa2-strict": true,
 	})); err != nil {
 		return 1
 	}
@@ -106,7 +112,7 @@ func runVEXDirect(args []string) int {
 			return 1
 		}
 		if *binaryPath == "" {
-			fmt.Fprintln(os.Stderr, "Error: --verify requires --binary <path> for SHA-256 subject binding verification")
+			fmt.Fprintln(os.Stderr, "Error: --verify requires --binary <path> for subject digest binding verification")
 			return 1
 		}
 		pkInput := *pubkeyPath
@@ -118,12 +124,12 @@ func runVEXDirect(args []string) int {
 			return 1
 		}
 
-		pubKey, err := vex.ParseEd25519PublicKey(pkInput)
+		pubKey, err := vex.ParseVerifyingKeyFile(pkInput)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error loading Ed25519 public key: %v\n", err)
+			fmt.Fprintf(os.Stderr, "Error loading verifying public key: %v\n", err)
 			return 1
 		}
-		expectedSHA, err := vex.HashFileSHA256(*binaryPath)
+		expectedDigests, err := vex.HashFileDual(*binaryPath)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error hashing binary: %v\n", err)
 			return 1
@@ -134,22 +140,26 @@ func runVEXDirect(args []string) int {
 			return 1
 		}
 
-		stmt, err := vex.VerifySignedOpenVEX(dsseBytes, pubKey, expectedSHA)
+		stmt, err := vex.VerifySignedOpenVEXWithOptions(dsseBytes, vex.VerifyVEXOptions{
+			PublicKey:       pubKey,
+			ExpectedDigests: expectedDigests,
+			CNSA2Strict:     *cnsa2Strict,
+		})
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "OpenVEX verification failed: %v\n", err)
-			if errors.Is(err, vex.ErrSubjectDigestMismatch) {
+			if errors.Is(err, vex.ErrSubjectDigestMismatch) && !errors.Is(err, pqc.ErrLegacyRejectedStrict) {
 				return cra.ExitCodeDigestMismatch
 			}
 			return 1
 		}
-		fmt.Fprintf(os.Stderr, "Verified DSSE OpenVEX: subject=%s sha256=%s statements=%d\n",
-			stmt.Subject[0].Name, stmt.Subject[0].Digest["sha256"], len(stmt.Predicate.Statements))
+		fmt.Fprintf(os.Stderr, "Verified DSSE OpenVEX (%s): subject=%s sha512=%s sha256=%s statements=%d\n",
+			pubKey.Algorithm(), stmt.Subject[0].Name, stmt.Subject[0].Digest["sha512"], stmt.Subject[0].Digest["sha256"], len(stmt.Predicate.Statements))
 		return 0
 	}
 
 	// --sign mode
 	if *binaryPath == "" {
-		fmt.Fprintln(os.Stderr, "Error: --sign requires --binary <path> to bind in-toto subject SHA-256")
+		fmt.Fprintln(os.Stderr, "Error: --sign requires --binary <path> to bind in-toto subject digests")
 		return 1
 	}
 
@@ -193,19 +203,20 @@ func runVEXDirect(args []string) int {
 	}
 
 	dsseBytes, pubKey, err := vex.SignOpenVEXWithKey(doc, vex.SignedVEXOptions{
-		ArtifactPath:    *binaryPath,
-		OfflineKeyPath:  *keyPath,
-		LocksmithSocket: sock,
+		ArtifactPath:       *binaryPath,
+		OfflineKeyPath:     *keyPath,
+		LocksmithSocket:    sock,
+		LocksmithSessionID: *locksmithSession,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error signing OpenVEX document: %v\n", err)
 		return 1
 	}
 
-	if *pubkeyOutPath != "" && len(pubKey) == ed25519.PublicKeySize {
-		pemBytes, err := vex.EncodeEd25519PublicKeyPEM(pubKey)
+	if *pubkeyOutPath != "" && !pubKey.IsZero() {
+		pemBytes, err := vex.EncodePublicKeyPEM(pubKey)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error encoding Ed25519 public key: %v\n", err)
+			fmt.Fprintf(os.Stderr, "Error encoding ML-DSA-87 public key: %v\n", err)
 			return 1
 		}
 		if err := writeFileAtomicNoSymlink(*pubkeyOutPath, pemBytes, 0644); err != nil {
@@ -219,7 +230,7 @@ func runVEXDirect(args []string) int {
 			fmt.Fprintf(os.Stderr, "Error writing output file: %v\n", err)
 			return 1
 		}
-		fmt.Fprintf(os.Stderr, "DSSE-signed OpenVEX document written to %s (%d statements)\n", filepath.Clean(*outputPath), len(doc.Statements))
+		fmt.Fprintf(os.Stderr, "ML-DSA-87 DSSE-signed OpenVEX document written to %s (%d statements)\n", filepath.Clean(*outputPath), len(doc.Statements))
 	} else {
 		fmt.Print(string(dsseBytes))
 	}
@@ -234,11 +245,12 @@ func runVEXKernel(args []string) int {
 	kallsymsPath := fs.String("kallsyms", "", "Path to /proc/kallsyms or symbol dump")
 	product := fs.String("product", "pkg:generic/linux-microvm-kernel@unknown", "Product package URL")
 	outputPath := fs.String("output", "", "Path to write OpenVEX JSON (default: stdout)")
-	doSign := fs.Bool("sign", false, "Sign generated OpenVEX inside a DSSE v1 envelope bound to --binary")
+	doSign := fs.Bool("sign", false, "Sign generated OpenVEX inside an ML-DSA-87 DSSE v1 envelope bound to --binary")
 	binaryPath := fs.String("binary", "", "Binary path for DSSE subject binding (required with --sign)")
-	keyPath := fs.String("key", "", "Path to Ed25519 private key for DSSE signing")
-	pubkeyOutPath := fs.String("pubkey-out", "", "Path to write Ed25519 public key PEM")
+	keyPath := fs.String("key", "", "Path to ML-DSA-87 private key for DSSE signing")
+	pubkeyOutPath := fs.String("pubkey-out", "", "Path to write ML-DSA-87 public key PEM")
 	locksmithSocket := fs.String("locksmith-socket", "", "Optional LOCKSMITH_SOCKET path for DSSE signing")
+	locksmithSession := fs.String("locksmith-session", "", "Optional LOCKSMITH_SESSION_ID for Locksmith UDS DSSE signing")
 
 	if err := fs.Parse(args); err != nil {
 		return 1
@@ -298,18 +310,19 @@ func runVEXKernel(args []string) int {
 		if sock == "" && *keyPath == "" {
 			sock = os.Getenv("LOCKSMITH_SOCKET")
 		}
-		var pubKey ed25519.PublicKey
+		var pubKey pqc.VerifyingKey
 		data, pubKey, err = vex.SignOpenVEXWithKey(doc, vex.SignedVEXOptions{
-			ArtifactPath:    *binaryPath,
-			OfflineKeyPath:  *keyPath,
-			LocksmithSocket: sock,
+			ArtifactPath:       *binaryPath,
+			OfflineKeyPath:     *keyPath,
+			LocksmithSocket:    sock,
+			LocksmithSessionID: *locksmithSession,
 		})
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error signing OpenVEX document: %v\n", err)
 			return 1
 		}
-		if *pubkeyOutPath != "" && len(pubKey) == ed25519.PublicKeySize {
-			pemBytes, err := vex.EncodeEd25519PublicKeyPEM(pubKey)
+		if *pubkeyOutPath != "" && !pubKey.IsZero() {
+			pemBytes, err := vex.EncodePublicKeyPEM(pubKey)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "Error encoding public key PEM: %v\n", err)
 				return 1

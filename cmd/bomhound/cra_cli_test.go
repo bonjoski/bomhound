@@ -1,8 +1,6 @@
 package main
 
 import (
-	"crypto/ed25519"
-	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"os"
@@ -11,40 +9,45 @@ import (
 	"testing"
 
 	"github.com/bonjoski/bomhound/pkg/cra"
+	"github.com/bonjoski/bomhound/pkg/pqc"
 	"github.com/bonjoski/bomhound/pkg/vex"
 )
 
 func TestCRACLI_EndToEndAndExit10OnTampering(t *testing.T) {
 	tmpDir := t.TempDir()
 
-	// 1. Generate release binary & keypair
+	// 1. Generate release binary & ML-DSA-87 keypair
 	binPath := filepath.Join(tmpDir, "demo-cli")
 	if err := os.WriteFile(binPath, []byte("demo-cli-release-v1.0.0"), 0600); err != nil {
 		t.Fatalf("write binary: %v", err)
 	}
-	binSHA, err := vex.HashFileSHA256(binPath)
+	binDigests, err := vex.HashFileDual(binPath)
 	if err != nil {
 		t.Fatalf("hash binary: %v", err)
 	}
 
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	priv, err := pqc.GenerateMLDSA87()
 	if err != nil {
-		t.Fatalf("GenerateKey: %v", err)
+		t.Fatalf("GenerateMLDSA87: %v", err)
 	}
-	privPEM, _ := vex.EncodeEd25519PrivateKeyPEM(priv)
+	pub, err := pqc.VerifyingKeyFromMLDSA87(priv.PublicKey())
+	if err != nil {
+		t.Fatalf("VerifyingKeyFromMLDSA87: %v", err)
+	}
+	privPEM, _ := vex.EncodeMLDSA87PrivateKeyPEM(priv)
 	keyPath := filepath.Join(tmpDir, "release.key")
 	if err := os.WriteFile(keyPath, privPEM, 0600); err != nil {
 		t.Fatalf("write key: %v", err)
 	}
 	pubOutPath := filepath.Join(tmpDir, "release.pub")
 
-	// 2. bomhound enrich --offline --ai-bom
+	// 2. bomhound enrich --offline --ai-bom (including SHA-512 model digest)
 	sbomIn := filepath.Join(tmpDir, "sbom.cdx.json")
 	sbomRaw := `{"bomFormat":"CycloneDX","specVersion":"1.5","version":1,"components":[{"type":"library","bom-ref":"pkg:golang/example/lib@v1.0.0","name":"example/lib","version":"v1.0.0","copyright":"Copyright 2026 Example"}]}`
 	if err := os.WriteFile(sbomIn, []byte(sbomRaw), 0600); err != nil {
 		t.Fatalf("write sbom: %v", err)
 	}
-	aibomYAML := "version: \"1\"\ncomponents:\n  - name: \"local-llm\"\n    type: \"machine-learning-model\"\n    version: \"1.0\"\n    airgap_capable: true\n"
+	aibomYAML := "version: \"1\"\ncomponents:\n  - name: \"local-llm\"\n    type: \"machine-learning-model\"\n    version: \"1.0\"\n    sha512: \"" + binDigests.SHA512 + "\"\n    airgap_capable: true\n"
 	if err := os.WriteFile(filepath.Join(tmpDir, ".ai-bom.yaml"), []byte(aibomYAML), 0600); err != nil {
 		t.Fatalf("write ai-bom: %v", err)
 	}
@@ -62,8 +65,8 @@ func TestCRACLI_EndToEndAndExit10OnTampering(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read enriched sbom: %v", err)
 	}
-	if !strings.Contains(string(enrichedBytes), "machine-learning-model") || !strings.Contains(string(enrichedBytes), "Copyright 2026 Example") {
-		t.Fatalf("enriched SBOM missing AI-BOM or mutated existing copyright: %s", string(enrichedBytes))
+	if !strings.Contains(string(enrichedBytes), "machine-learning-model") || !strings.Contains(string(enrichedBytes), "Copyright 2026 Example") || !strings.Contains(string(enrichedBytes), "SHA-512") {
+		t.Fatalf("enriched SBOM missing AI-BOM, SHA-512 hash, or mutated existing copyright: %s", string(enrichedBytes))
 	}
 
 	// 3. bomhound vex --sign --binary --key --pubkey-out
@@ -78,25 +81,37 @@ func TestCRACLI_EndToEndAndExit10OnTampering(t *testing.T) {
 		t.Fatalf("runVEX --sign failed with exit code %d", code)
 	}
 
-	// Verify via CLI
+	// Verify via CLI with --cnsa2-strict
 	if code := runVEX([]string{
 		"--verify",
+		"--cnsa2-strict",
 		"--binary", binPath,
 		"--pubkey", pubOutPath,
 		vexOut,
 	}); code != 0 {
-		t.Fatalf("runVEX --verify failed with exit code %d", code)
+		t.Fatalf("runVEX --verify --cnsa2-strict failed with exit code %d", code)
 	}
 
-	// 4. Create matching Soulcaster SLSA DSSE .intoto.jsonl
+	// 4. Create matching Soulcaster SLSA ML-DSA-87 DSSE .intoto.jsonl with dual sha512+sha256
 	slsaStmt := map[string]any{
-		"_type":         vex.InTotoStatementTypeV1,
-		"subject":       []map[string]any{{"name": "demo-cli", "digest": map[string]string{"sha256": binSHA}}},
+		"_type": vex.InTotoStatementTypeV1,
+		"subject": []map[string]any{
+			{
+				"name": "demo-cli",
+				"digest": map[string]string{
+					"sha512": binDigests.SHA512,
+					"sha256": binDigests.SHA256,
+				},
+			},
+		},
 		"predicateType": cra.SLSAPredicateTypeV1,
 		"predicate":     map[string]any{"buildDefinition": map[string]any{"buildType": "https://bonjoski.github.io/soulcaster/build/v1"}},
 	}
 	slsaPayload, _ := json.Marshal(slsaStmt)
-	slsaSig := ed25519.Sign(priv, vex.ComputePAE(vex.DSSEPayloadTypeInToto, slsaPayload))
+	slsaSig, err := pqc.SignMLDSA87(priv, vex.ComputePAE(vex.DSSEPayloadTypeInToto, slsaPayload))
+	if err != nil {
+		t.Fatalf("SignMLDSA87 SLSA: %v", err)
+	}
 	slsaEnv, _ := json.Marshal(vex.DSSEEnvelope{
 		PayloadType: vex.DSSEPayloadTypeInToto,
 		Payload:     base64.StdEncoding.EncodeToString(slsaPayload),
@@ -107,10 +122,11 @@ func TestCRACLI_EndToEndAndExit10OnTampering(t *testing.T) {
 		t.Fatalf("write slsa: %v", err)
 	}
 
-	// 5. bomhound bundle --cra & bomhound bundle --verify
+	// 5. bomhound bundle --cra & bomhound bundle --verify --cnsa2-strict
 	bundleOut := filepath.Join(tmpDir, "demo-cli-v1.0.0-cra-evidence.tar.gz")
 	if code := runBundle([]string{
 		"--cra",
+		"--cnsa2-strict",
 		"--root", tmpDir,
 		"--binary", binPath,
 		"--sbom", sbomOut,
@@ -119,17 +135,18 @@ func TestCRACLI_EndToEndAndExit10OnTampering(t *testing.T) {
 		"--pubkey", pubOutPath,
 		"--out", bundleOut,
 	}); code != 0 {
-		t.Fatalf("runBundle --cra failed with exit code %d", code)
+		t.Fatalf("runBundle --cra --cnsa2-strict failed with exit code %d", code)
 	}
 
-	// Verify with positional bundle path BEFORE --pubkey flag
+	// Verify with positional bundle path BEFORE --pubkey and --cnsa2-strict flags
 	if code := runBundle([]string{
 		"--verify",
 		bundleOut,
+		"--cnsa2-strict",
 		"--pubkey", pubOutPath,
 		"--binary", binPath,
 	}); code != 0 {
-		t.Fatalf("runBundle --verify failed with exit code %d", code)
+		t.Fatalf("runBundle --verify --cnsa2-strict failed with exit code %d", code)
 	}
 
 	// 6. Tampered binary MUST exit 10 (fail-closed mix-and-match protection)

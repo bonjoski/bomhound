@@ -4,11 +4,8 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
-	"crypto/ed25519"
-	"crypto/rand"
-	"crypto/sha256"
+	"crypto/mldsa"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,7 +14,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/bonjoski/bomhound/pkg/pqc"
 	"github.com/bonjoski/bomhound/pkg/vex"
 )
 
@@ -29,19 +28,19 @@ type testBundleFixture struct {
 	slsaPath   string
 	riskPath   string
 	aibomPath  string
-	pubKey     ed25519.PublicKey
-	privKey    ed25519.PrivateKey
-	binSHA256  string
+	pubKey     pqc.VerifyingKey
+	privKey    *mldsa.PrivateKey
+	binDigests pqc.DualDigests
 }
 
-func makeSignedSLSA(t *testing.T, subjectName, subjectSHA256 string, priv ed25519.PrivateKey) []byte {
+func makeSignedSLSA(t *testing.T, subjectName string, digest map[string]string, priv *mldsa.PrivateKey) []byte {
 	t.Helper()
 	stmt := map[string]any{
 		"_type": vex.InTotoStatementTypeV1,
 		"subject": []map[string]any{
 			{
 				"name":   subjectName,
-				"digest": map[string]string{"sha256": subjectSHA256},
+				"digest": digest,
 			},
 		},
 		"predicateType": SLSAPredicateTypeV1,
@@ -59,8 +58,14 @@ func makeSignedSLSA(t *testing.T, subjectName, subjectSHA256 string, priv ed2551
 		t.Fatalf("marshal SLSA statement: %v", err)
 	}
 	pae := vex.ComputePAE(vex.DSSEPayloadTypeInToto, payload)
-	sig := ed25519.Sign(priv, pae)
-	pub := priv.Public().(ed25519.PublicKey)
+	sig, err := pqc.SignMLDSA87(priv, pae)
+	if err != nil {
+		t.Fatalf("SignMLDSA87: %v", err)
+	}
+	pub, err := pqc.VerifyingKeyFromMLDSA87(priv.PublicKey())
+	if err != nil {
+		t.Fatalf("VerifyingKeyFromMLDSA87: %v", err)
+	}
 
 	env := vex.DSSEEnvelope{
 		PayloadType: vex.DSSEPayloadTypeInToto,
@@ -82,16 +87,20 @@ func makeSignedSLSA(t *testing.T, subjectName, subjectSHA256 string, priv ed2551
 func createValidFixture(t *testing.T) *testBundleFixture {
 	t.Helper()
 	root := t.TempDir()
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	priv, err := pqc.GenerateMLDSA87()
 	if err != nil {
-		t.Fatalf("GenerateKey: %v", err)
+		t.Fatalf("GenerateMLDSA87: %v", err)
+	}
+	pub, err := pqc.VerifyingKeyFromMLDSA87(priv.PublicKey())
+	if err != nil {
+		t.Fatalf("VerifyingKeyFromMLDSA87: %v", err)
 	}
 
 	binPath := filepath.Join(root, "myapp")
 	if err := os.WriteFile(binPath, []byte("hermetic-release-binary-v1.0.0"), 0600); err != nil {
 		t.Fatalf("write binary: %v", err)
 	}
-	binSHA, err := vex.HashFileSHA256(binPath)
+	binDigests, err := vex.HashFileDual(binPath)
 	if err != nil {
 		t.Fatalf("hash binary: %v", err)
 	}
@@ -134,7 +143,10 @@ func createValidFixture(t *testing.T) *testBundleFixture {
 		t.Fatalf("write vex: %v", err)
 	}
 
-	slsaBytes := makeSignedSLSA(t, "myapp", binSHA, priv)
+	slsaBytes := makeSignedSLSA(t, "myapp", map[string]string{
+		"sha512": binDigests.SHA512,
+		"sha256": binDigests.SHA256,
+	}, priv)
 	slsaPath := filepath.Join(root, "myapp.intoto.jsonl")
 	if err := os.WriteFile(slsaPath, slsaBytes, 0600); err != nil {
 		t.Fatalf("write slsa: %v", err)
@@ -172,11 +184,11 @@ components:
 		aibomPath:  aibomPath,
 		pubKey:     pub,
 		privKey:    priv,
-		binSHA256:  binSHA,
+		binDigests: binDigests,
 	}
 }
 
-func TestAdversarial_MixAndMatchDigestTampering(t *testing.T) {
+func TestAdversarial_MixAndMatchAndSplitDigestTampering(t *testing.T) {
 	fx := createValidFixture(t)
 	epoch := int64(1764201600)
 
@@ -201,7 +213,10 @@ func TestAdversarial_MixAndMatchDigestTampering(t *testing.T) {
 	}
 
 	// 2. Valid binary + valid VEX, but SLSA provenance attests a different binary digest
-	otherDigest := strings.Repeat("f", 64)
+	otherDigest := map[string]string{
+		"sha512": strings.Repeat("f", 128),
+		"sha256": strings.Repeat("f", 64),
+	}
 	mismatchSLSA := filepath.Join(fx.root, "old.intoto.jsonl")
 	if err := os.WriteFile(mismatchSLSA, makeSignedSLSA(t, "myapp", otherDigest, fx.privKey), 0600); err != nil {
 		t.Fatalf("write mismatched SLSA: %v", err)
@@ -220,12 +235,126 @@ func TestAdversarial_MixAndMatchDigestTampering(t *testing.T) {
 	if !errors.Is(err, ErrDigestMismatch) {
 		t.Fatalf("expected ErrDigestMismatch for mix-and-match SLSA, got: %v", err)
 	}
+
+	// 3. Split-digest poisoning: SLSA has matching sha512 but mismatched sha256 -> MUST fail closed!
+	splitSLSA1 := filepath.Join(fx.root, "split1.intoto.jsonl")
+	if err := os.WriteFile(splitSLSA1, makeSignedSLSA(t, "myapp", map[string]string{
+		"sha512": fx.binDigests.SHA512,
+		"sha256": strings.Repeat("0", 64),
+	}, fx.privKey), 0600); err != nil {
+		t.Fatalf("write split SLSA 1: %v", err)
+	}
+	_, err = BuildCRABundle(CRABundleSpec{
+		WorkspaceRoot:   fx.root,
+		BinaryPath:      fx.binaryPath,
+		SBOMPath:        fx.sbomPath,
+		VEXDSSEPath:     fx.vexPath,
+		SLSAIntotoPath:  splitSLSA1,
+		OutputTarGz:     filepath.Join(fx.root, "split1.tar.gz"),
+		VEXPublicKey:    fx.pubKey,
+		SourceDateEpoch: &epoch,
+	})
+	if !errors.Is(err, ErrDigestMismatch) {
+		t.Fatalf("expected ErrDigestMismatch for split sha512-match/sha256-mismatch SLSA, got: %v", err)
+	}
+
+	// 4. Split-digest poisoning: multi-subject SLSA with one poisoned subject + one valid subject -> MUST fail closed!
+	multiStmt := map[string]any{
+		"_type": vex.InTotoStatementTypeV1,
+		"subject": []map[string]any{
+			{"name": "myapp", "digest": map[string]string{"sha512": fx.binDigests.SHA512, "sha256": strings.Repeat("e", 64)}},
+			{"name": "myapp", "digest": map[string]string{"sha512": fx.binDigests.SHA512, "sha256": fx.binDigests.SHA256}},
+		},
+		"predicateType": SLSAPredicateTypeV1,
+		"predicate":     map[string]any{},
+	}
+	multiPayload, _ := json.Marshal(multiStmt)
+	multiSig, _ := pqc.SignMLDSA87(fx.privKey, vex.ComputePAE(vex.DSSEPayloadTypeInToto, multiPayload))
+	multiEnv, _ := json.Marshal(vex.DSSEEnvelope{
+		PayloadType: vex.DSSEPayloadTypeInToto,
+		Payload:     base64.StdEncoding.EncodeToString(multiPayload),
+		Signatures:  []vex.DSSESignature{{KeyID: fx.pubKey.KeyID(), Sig: base64.StdEncoding.EncodeToString(multiSig)}},
+	})
+	multiSLSAPath := filepath.Join(fx.root, "multi-poison.intoto.jsonl")
+	if err := os.WriteFile(multiSLSAPath, append(multiEnv, '\n'), 0600); err != nil {
+		t.Fatalf("write multi SLSA: %v", err)
+	}
+	_, err = BuildCRABundle(CRABundleSpec{
+		WorkspaceRoot:   fx.root,
+		BinaryPath:      fx.binaryPath,
+		SBOMPath:        fx.sbomPath,
+		VEXDSSEPath:     fx.vexPath,
+		SLSAIntotoPath:  multiSLSAPath,
+		OutputTarGz:     filepath.Join(fx.root, "multi-poison.tar.gz"),
+		VEXPublicKey:    fx.pubKey,
+		SourceDateEpoch: &epoch,
+	})
+	if !errors.Is(err, ErrDigestMismatch) {
+		t.Fatalf("expected ErrDigestMismatch for multi-subject split-digest poisoning, got: %v", err)
+	}
+}
+
+func TestAdversarial_LegacyV1BundleTransitionAndStrictRejection(t *testing.T) {
+	fx := createValidFixture(t)
+	sbomBytes, _ := os.ReadFile(fx.sbomPath)
+	vexBytes, _ := os.ReadFile(fx.vexPath)
+	slsaBytes := makeSignedSLSA(t, "myapp", map[string]string{"sha256": fx.binDigests.SHA256}, fx.privKey)
+
+	entries := map[string][]byte{
+		EntrySBOM:       sbomBytes,
+		EntryVEX:        vexBytes,
+		EntryProvenance: slsaBytes,
+	}
+	artifacts := map[string]string{
+		EntrySBOM:       pqc.DualBytesDigests(sbomBytes).SHA256,
+		EntryVEX:        pqc.DualBytesDigests(vexBytes).SHA256,
+		EntryProvenance: pqc.DualBytesDigests(slsaBytes).SHA256,
+	}
+	legacyManifest := &CRAManifest{
+		SchemaVersion:   LegacySchemaVersionV1,
+		Standards:       DefaultStandards,
+		SubjectName:     "myapp",
+		SubjectSHA256:   fx.binDigests.SHA256,
+		Artifacts:       artifacts,
+		DeferredClauses: DefaultDeferredClauses,
+		GeneratedAt:     time.Unix(1764201600, 0).UTC().Format(time.RFC3339),
+	}
+	mb, _ := json.MarshalIndent(legacyManifest, "", "  ")
+	entries[EntryManifest] = append(mb, '\n')
+
+	legacyPath := filepath.Join(fx.root, "legacy-v1.tar.gz")
+	if err := writeDeterministicTarGzAtomic(legacyPath, entries, time.Unix(1764201600, 0).UTC()); err != nil {
+		t.Fatalf("write legacy v1 bundle: %v", err)
+	}
+
+	// Non-strict mode verifies legacy v1 bundle cleanly when binary is supplied (allowing VEX dual digest check).
+	t.Setenv(pqc.CNSA2StrictEnv, "")
+	res, err := VerifyCRABundleWithOptions(legacyPath, VerifyOptions{
+		VEXPublicKey:       fx.pubKey,
+		ExpectedBinaryPath: fx.binaryPath,
+		CNSA2Strict:        false,
+	})
+	if err != nil {
+		t.Fatalf("expected legacy v1 bundle verification to pass in non-strict mode, got: %v", err)
+	}
+	if res.Manifest.SchemaVersion != LegacySchemaVersionV1 {
+		t.Fatalf("expected %s, got %s", LegacySchemaVersionV1, res.Manifest.SchemaVersion)
+	}
+
+	// Strict mode MUST reject legacy v1 bundle fail-closed!
+	_, err = VerifyCRABundleWithOptions(legacyPath, VerifyOptions{
+		VEXPublicKey:       fx.pubKey,
+		ExpectedBinaryPath: fx.binaryPath,
+		CNSA2Strict:        true,
+	})
+	if !errors.Is(err, ErrLegacyRejectedStrict) {
+		t.Fatalf("expected ErrLegacyRejectedStrict for legacy v1 bundle under strict mode, got: %v", err)
+	}
 }
 
 func TestAdversarial_ForgedDSSESignature(t *testing.T) {
 	fx := createValidFixture(t)
-	attackerPub, attackerPriv, _ := ed25519.GenerateKey(rand.Reader)
-	_ = attackerPub
+	attackerPriv, _ := pqc.GenerateMLDSA87()
 
 	// Attacker signs forged VEX claiming CVE not affected
 	forgedDoc := vex.NewOpenVEXDocument("attacker")
@@ -256,8 +385,8 @@ func TestAdversarial_ForgedDSSESignature(t *testing.T) {
 
 	// Unsigned SLSA rejected when AllowUnsignedLocal is false
 	unsignedSLSA := filepath.Join(fx.root, "unsigned.intoto.jsonl")
-	rawStmt := fmt.Sprintf(`{"_type":%q,"subject":[{"name":"myapp","digest":{"sha256":%q}}],"predicateType":%q,"predicate":{}}`,
-		vex.InTotoStatementTypeV1, fx.binSHA256, SLSAPredicateTypeV1)
+	rawStmt := fmt.Sprintf(`{"_type":%q,"subject":[{"name":"myapp","digest":{"sha512":%q,"sha256":%q}}],"predicateType":%q,"predicate":{}}`,
+		vex.InTotoStatementTypeV1, fx.binDigests.SHA512, fx.binDigests.SHA256, SLSAPredicateTypeV1)
 	if err := os.WriteFile(unsignedSLSA, []byte(rawStmt), 0600); err != nil {
 		t.Fatalf("write unsigned slsa: %v", err)
 	}
@@ -272,6 +401,40 @@ func TestAdversarial_ForgedDSSESignature(t *testing.T) {
 	})
 	if !errors.Is(err, ErrSignatureInvalid) {
 		t.Fatalf("expected ErrSignatureInvalid for unsigned SLSA, got: %v", err)
+	}
+
+	// Unsigned SLSA MUST ALSO be rejected when AllowUnsignedLocal is true IF a non-zero public key was provided!
+	_, err = BuildCRABundle(CRABundleSpec{
+		WorkspaceRoot:      fx.root,
+		BinaryPath:         fx.binaryPath,
+		SBOMPath:           fx.sbomPath,
+		VEXDSSEPath:        fx.vexPath,
+		SLSAIntotoPath:     unsignedSLSA,
+		OutputTarGz:        filepath.Join(fx.root, "unsigned-slsa-with-key.tar.gz"),
+		VEXPublicKey:       fx.pubKey,
+		AllowUnsignedLocal: true,
+	})
+	if !errors.Is(err, ErrSignatureInvalid) {
+		t.Fatalf("expected ErrSignatureInvalid for unsigned SLSA when pubKey is set, got: %v", err)
+	}
+
+	// Multi-line provenance.intoto.jsonl (smuggled 2nd line) MUST be rejected fail-closed!
+	slsaRaw, _ := os.ReadFile(fx.slsaPath)
+	smuggledSLSA := filepath.Join(fx.root, "smuggled.intoto.jsonl")
+	if err := os.WriteFile(smuggledSLSA, append(slsaRaw, []byte(`{"smuggled":"AKIA`+`IOSFODNN7EXAMPLE"}`+"\n")...), 0600); err != nil {
+		t.Fatalf("write smuggled slsa: %v", err)
+	}
+	_, err = BuildCRABundle(CRABundleSpec{
+		WorkspaceRoot:  fx.root,
+		BinaryPath:     fx.binaryPath,
+		SBOMPath:       fx.sbomPath,
+		VEXDSSEPath:    fx.vexPath,
+		SLSAIntotoPath: smuggledSLSA,
+		OutputTarGz:    filepath.Join(fx.root, "smuggled.tar.gz"),
+		VEXPublicKey:   fx.pubKey,
+	})
+	if !errors.Is(err, ErrArchiveViolation) {
+		t.Fatalf("expected ErrArchiveViolation for multi-line smuggled SLSA JSONL, got: %v", err)
 	}
 }
 
@@ -380,7 +543,8 @@ func TestAdversarial_SecretScrubberRejectsLeakedCredentials(t *testing.T) {
 }
 
 func TestAdversarial_AntiTarSlipAndMaliciousArchives(t *testing.T) {
-	pub, _, _ := ed25519.GenerateKey(rand.Reader)
+	priv, _ := pqc.GenerateMLDSA87()
+	pub, _ := pqc.VerifyingKeyFromMLDSA87(priv.PublicKey())
 	tmpDir := t.TempDir()
 
 	writeMaliciousTarGz := func(name string, hdr *tar.Header, payload []byte) string {
@@ -444,7 +608,8 @@ func TestAdversarial_AntiTarSlipAndMaliciousArchives(t *testing.T) {
 }
 
 func TestAdversarial_OversizedJSONBombRejected(t *testing.T) {
-	pub, _, _ := ed25519.GenerateKey(rand.Reader)
+	priv, _ := pqc.GenerateMLDSA87()
+	pub, _ := pqc.VerifyingKeyFromMLDSA87(priv.PublicKey())
 	tmpDir := t.TempDir()
 	bombPath := filepath.Join(tmpDir, "json-bomb.tar.gz")
 
@@ -506,6 +671,7 @@ func TestAdversarial_DeterministicReproducibilityAndConcurrencyN8(t *testing.T) 
 		AIBOMPath:       fx.aibomPath,
 		OutputTarGz:     outA,
 		VEXPublicKey:    fx.pubKey,
+		CNSA2Strict:     true,
 		SourceDateEpoch: &epoch,
 	})
 	if err != nil {
@@ -516,6 +682,12 @@ func TestAdversarial_DeterministicReproducibilityAndConcurrencyN8(t *testing.T) 
 	}
 	if manifestA.SubjectName != "myapp" {
 		t.Errorf("expected host-path-stripped SubjectName 'myapp', got %q", manifestA.SubjectName)
+	}
+	if manifestA.SubjectSHA512 != fx.binDigests.SHA512 {
+		t.Errorf("unexpected SubjectSHA512: %s", manifestA.SubjectSHA512)
+	}
+	if manifestA.SubjectSHA256 != fx.binDigests.SHA256 {
+		t.Errorf("unexpected SubjectSHA256: %s", manifestA.SubjectSHA256)
 	}
 	if len(manifestA.DeferredClauses) != 1 || manifestA.DeferredClauses[0] != "BS EN 40000-1-3 (pending BSI 2027)" {
 		t.Errorf("unexpected DeferredClauses: %v", manifestA.DeferredClauses)
@@ -531,6 +703,7 @@ func TestAdversarial_DeterministicReproducibilityAndConcurrencyN8(t *testing.T) 
 		AIBOMPath:       fx.aibomPath,
 		OutputTarGz:     outB,
 		VEXPublicKey:    fx.pubKey,
+		CNSA2Strict:     true,
 		SourceDateEpoch: &epoch,
 	})
 	if err != nil {
@@ -549,13 +722,16 @@ func TestAdversarial_DeterministicReproducibilityAndConcurrencyN8(t *testing.T) 
 		t.Fatalf("expected deterministic byte-identical tar.gz bundles, got differing outputs")
 	}
 
-	expectedBundleSHA := sha256.Sum256(bytesA)
-	expectedBundleHex := hex.EncodeToString(expectedBundleSHA[:])
+	expectedBundleHex := pqc.SHA512Hex(bytesA)
 
-	// Verify valid bundle passes VerifyCRABundle.
-	res, err := VerifyCRABundle(outA, fx.pubKey)
+	// Verify valid bundle passes VerifyCRABundleWithOptions (strict).
+	res, err := VerifyCRABundleWithOptions(outA, VerifyOptions{
+		VEXPublicKey:       fx.pubKey,
+		ExpectedBinaryPath: fx.binaryPath,
+		CNSA2Strict:        true,
+	})
 	if err != nil {
-		t.Fatalf("VerifyCRABundle failed: %v", err)
+		t.Fatalf("VerifyCRABundleWithOptions failed: %v", err)
 	}
 	if res.ArtifactCount != 5 { // sbom, vex, provenance, risk, ai-bom
 		t.Errorf("expected 5 artifacts, got %d", res.ArtifactCount)
@@ -581,6 +757,7 @@ func TestAdversarial_DeterministicReproducibilityAndConcurrencyN8(t *testing.T) 
 				AIBOMPath:       fx.aibomPath,
 				OutputTarGz:     outPath,
 				VEXPublicKey:    fx.pubKey,
+				CNSA2Strict:     true,
 				SourceDateEpoch: &epoch,
 			}); err != nil {
 				errCh <- fmt.Errorf("worker %d build: %w", id, err)
@@ -591,12 +768,14 @@ func TestAdversarial_DeterministicReproducibilityAndConcurrencyN8(t *testing.T) 
 				errCh <- fmt.Errorf("worker %d read: %w", id, err)
 				return
 			}
-			sum := sha256.Sum256(raw)
-			if got := hex.EncodeToString(sum[:]); got != expectedBundleHex {
+			if got := pqc.SHA512Hex(raw); got != expectedBundleHex {
 				errCh <- fmt.Errorf("worker %d non-deterministic digest %s != %s", id, got, expectedBundleHex)
 				return
 			}
-			if _, err := VerifyCRABundle(outPath, fx.pubKey); err != nil {
+			if _, err := VerifyCRABundleWithOptions(outPath, VerifyOptions{
+				VEXPublicKey: fx.pubKey,
+				CNSA2Strict:  true,
+			}); err != nil {
 				errCh <- fmt.Errorf("worker %d verify: %w", id, err)
 				return
 			}

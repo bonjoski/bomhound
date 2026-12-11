@@ -20,15 +20,15 @@ A high-performance CLI tool and Go library for enriching Software Bill of Materi
 - **CI/CD Quality Gate**: Enforce coverage thresholds with `--min-coverage <percent>` and `--fail-on-missing` returning non-zero exit codes (Exit Code 5) on compliance failure.
 - **High-Performance Caching**: Atomic read-merge-write caching with content-addressed directory stores and negative lookup caching with 7-day TTL.
 - **CycloneDX 1.6 AI-BOM Metadata (`--ai-bom`)**: Inject local AI models (`machine-learning-model`), MCP servers, and agent runtimes from a root-confined `.ai-bom.yaml` (`os.OpenRoot`) without mutating existing hashes or copyrights.
-- **DSSE-Signed OpenVEX (`bomhound vex --sign`)**: Wrap OpenVEX v0.2.0 statements in standard in-toto v1.0 / DSSE v1 Ed25519 envelopes cryptographically bound to the release binary SHA-256 digest (via local Ed25519 key, ephemeral offline keypair, or optional `LOCKSMITH_SOCKET`).
-- **Offline EU CRA Lifecycle Evidence Bundler (`bomhound bundle --cra`)**: Assemble and verify deterministic, air-gapped `BS EN 40000-1-1` / `1-2` `.tar.gz` bundles cross-verifying exact binary SHA-256 across OpenVEX and Soulcaster SLSA provenance (fail-closed Exit Code 10 on mix-and-match tampering, built-in secret scrubber, anti-tar-slip & bounded memory verification).
+- **DSSE-Signed OpenVEX (`bomhound vex --sign`)**: Wrap OpenVEX v0.2.0 statements in standard in-toto v1.0 / DSSE v1 **ML-DSA-87** (CNSA 2.0) envelopes cryptographically bound to paired release binary **SHA-512 + SHA-256** digests (via local ML-DSA-87 key, ephemeral offline keypair, or optional `LOCKSMITH_SOCKET`), with read-only legacy Ed25519 transition verification and `--cnsa2-strict` enforcement.
+- **Offline EU CRA Lifecycle Evidence Bundler (`bomhound bundle --cra`)**: Assemble and verify deterministic, air-gapped `BS EN 40000-1-1` / `1-2` `.tar.gz` bundles (`cra-evidence-v2`, SHA-512 artifact manifests) cross-verifying paired binary **SHA-512 + SHA-256** digests across OpenVEX and Soulcaster SLSA provenance (fail-closed AND-verification with Exit Code 10 on mix-and-match or split-digest tampering, `--cnsa2-strict` opt-in, built-in secret scrubber, anti-tar-slip & bounded memory verification).
 
 ---
 
 ## Installation
 
 ### Prerequisites
-- Go 1.21 or later
+- Go 1.27.4 or later
 - GitHub Personal Access Token (PAT) managed securely:
   - Configured via [Locksmith](https://github.com/bonjoski/locksmith) biometric vault (configured in `.bomhound.yaml` or `--locksmith-key`)
   - Piped via standard input (`--token-stdin`)

@@ -148,3 +148,28 @@ func TestLoadAIBOMConfig_RejectsSymlinkAndTraversal(t *testing.T) {
 		t.Errorf("expected ErrSymlinkRejected for symlinked parent dir, got: %v", err)
 	}
 }
+
+func TestAIBOM_SHA512AndDualDigestEmission(t *testing.T) {
+	valid512 := strings.Repeat("a", 128)
+	valid256 := strings.Repeat("b", 64)
+
+	cfg, err := ParseAIBOMConfig([]byte("version: \"1\"\ncomponents:\n  - name: \"pqc-model\"\n    type: \"machine-learning-model\"\n    version: \"2.0\"\n    sha512: \"" + valid512 + "\"\n    sha256: \"" + valid256 + "\"\n    airgap_capable: true\n"))
+	if err != nil {
+		t.Fatalf("ParseAIBOMConfig dual digest failed: %v", err)
+	}
+	out, err := InjectAIBOMJSON([]byte(`{"bomFormat":"CycloneDX","specVersion":"1.6","version":1,"components":[]}`), cfg)
+	if err != nil {
+		t.Fatalf("InjectAIBOMJSON failed: %v", err)
+	}
+	if !strings.Contains(string(out), `"SHA-512"`) || !strings.Contains(string(out), valid512) {
+		t.Errorf("expected SHA-512 hash in CycloneDX output, got: %s", string(out))
+	}
+	if !strings.Contains(string(out), `"SHA-256"`) || !strings.Contains(string(out), valid256) {
+		t.Errorf("expected SHA-256 interop hash in CycloneDX output, got: %s", string(out))
+	}
+
+	// Malformed sha512 rejected fail-closed.
+	if _, err := ParseAIBOMConfig([]byte("components:\n  - name: \"bad\"\n    type: \"machine-learning-model\"\n    version: \"1.0\"\n    sha512: \"not-hex\"\n")); err == nil {
+		t.Fatal("expected malformed sha512 to be rejected")
+	}
+}

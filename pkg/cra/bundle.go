@@ -5,11 +5,7 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
-	"crypto/ed25519"
-	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,12 +19,16 @@ import (
 	"time"
 
 	cdx "github.com/CycloneDX/cyclonedx-go"
+	"github.com/bonjoski/bomhound/pkg/pqc"
 	"github.com/bonjoski/bomhound/pkg/vex"
 )
 
 const (
-	// SchemaVersion is the CRA offline lifecycle evidence manifest schema version.
-	SchemaVersion = "cra-evidence-v1"
+	// SchemaVersion is the CNSA 2.0 CRA offline lifecycle evidence manifest schema version (SHA-512 + dual subject).
+	SchemaVersion = "cra-evidence-v2"
+
+	// LegacySchemaVersionV1 is the legacy SHA-256 CRA manifest schema accepted for read-only verification unless strict mode is enabled.
+	LegacySchemaVersionV1 = "cra-evidence-v1"
 
 	// DefaultStandardVersion is the human-readable standards descriptor for BS EN 40000-1-1 / 1-2.
 	DefaultStandardVersion = "BS EN 40000-1-1:2026 / BS EN 40000-1-2:2026"
@@ -44,6 +44,9 @@ const (
 
 	// MaxArchiveBytes caps total decompressed archive payload to 128 MiB.
 	MaxArchiveBytes = 128 << 20
+
+	// maxDSSESignatures caps signature entries inside a single DSSE envelope to prevent CPU amplification.
+	maxDSSESignatures = 16
 
 	// Archive entry filenames (always normalized, zero host path leakage).
 	EntryManifest   = "manifest.json"
@@ -61,8 +64,8 @@ var (
 	// DefaultDeferredClauses explicitly records pending standards deferred until publication.
 	DefaultDeferredClauses = []string{"BS EN 40000-1-3 (pending BSI 2027)"}
 
-	// ErrDigestMismatch indicates a mix-and-match subject SHA-256 mismatch across binary/VEX/SLSA/manifest.
-	ErrDigestMismatch = errors.New("CRA evidence subject SHA-256 digest mismatch")
+	// ErrDigestMismatch indicates a mix-and-match subject digest mismatch across binary/VEX/SLSA/manifest.
+	ErrDigestMismatch = errors.New("CRA evidence subject digest mismatch")
 
 	// ErrSignatureInvalid indicates missing or invalid DSSE cryptographic signature.
 	ErrSignatureInvalid = errors.New("CRA evidence DSSE signature verification failed")
@@ -72,23 +75,27 @@ var (
 
 	// ErrArchiveViolation indicates a malformed, oversized, or tar-slip archive.
 	ErrArchiveViolation = errors.New("CRA evidence archive integrity or safety violation")
+
+	// ErrLegacyRejectedStrict indicates a legacy v1 manifest, Ed25519 signature, or SHA-256-only digest was blocked in CNSA 2.0 strict mode.
+	ErrLegacyRejectedStrict = pqc.ErrLegacyRejectedStrict
 )
 
 // CRABundleSpec defines all inputs and policy options for assembling an offline CRA evidence bundle.
 type CRABundleSpec struct {
-	StandardVersion    string            // Defaults to DefaultStandardVersion
-	WorkspaceRoot      string            // Optional workspace root for os.OpenRoot confinement
-	BinaryPath         string            // Release binary whose SHA-256 is cross-verified
-	SBOMPath           string            // CycloneDX SBOM JSON
-	VEXDSSEPath        string            // DSSE-signed OpenVEX file
-	SLSAIntotoPath     string            // Soulcaster SLSA .intoto.jsonl file
-	RiskConfigPath     string            // Optional cra-risk.yaml lifecycle risk metadata
-	AIBOMPath          string            // Optional .ai-bom.yaml metadata
-	OutputTarGz        string            // Destination .tar.gz path (written atomically)
-	VEXPublicKey       ed25519.PublicKey // Trusted Ed25519 public key for VEX DSSE verification
-	SLSAPublicKey      ed25519.PublicKey // Optional Ed25519 public key for SLSA DSSE verification (defaults to VEXPublicKey)
-	AllowUnsignedLocal bool              // Explicit dry-run override for unsigned local attestations (default false)
-	SourceDateEpoch    *int64            // Optional deterministic UNIX timestamp override
+	StandardVersion    string           // Defaults to DefaultStandardVersion
+	WorkspaceRoot      string           // Optional workspace root for os.OpenRoot confinement
+	BinaryPath         string           // Release binary whose dual SHA-512 + SHA-256 digests are cross-verified
+	SBOMPath           string           // CycloneDX SBOM JSON
+	VEXDSSEPath        string           // DSSE-signed OpenVEX file
+	SLSAIntotoPath     string           // Soulcaster SLSA .intoto.jsonl file
+	RiskConfigPath     string           // Optional cra-risk.yaml lifecycle risk metadata
+	AIBOMPath          string           // Optional .ai-bom.yaml metadata
+	OutputTarGz        string           // Destination .tar.gz path (written atomically)
+	VEXPublicKey       pqc.VerifyingKey // Trusted ML-DSA-87 (primary) or legacy Ed25519 public key for VEX DSSE verification
+	SLSAPublicKey      pqc.VerifyingKey // Optional separate public key for SLSA DSSE verification (defaults to VEXPublicKey)
+	AllowUnsignedLocal bool             // Explicit dry-run override for unsigned local attestations (default false)
+	CNSA2Strict        bool             // Reject legacy Ed25519 signatures and SHA-256-only subjects
+	SourceDateEpoch    *int64           // Optional deterministic UNIX timestamp override
 }
 
 // CRAManifest is the tamper-evident manifest written as manifest.json inside the CRA bundle.
@@ -96,7 +103,8 @@ type CRAManifest struct {
 	SchemaVersion   string            `json:"schema_version"`
 	Standards       []string          `json:"standards"`
 	SubjectName     string            `json:"subject_name"`
-	SubjectSHA256   string            `json:"subject_sha256"`
+	SubjectSHA512   string            `json:"subject_sha512,omitempty"`
+	SubjectSHA256   string            `json:"subject_sha256,omitempty"`
 	Artifacts       map[string]string `json:"artifacts"`
 	DeferredClauses []string          `json:"deferred_clauses"`
 	GeneratedAt     string            `json:"generated_at"`
@@ -104,10 +112,11 @@ type CRAManifest struct {
 
 // VerifyOptions customizes offline CRA bundle verification.
 type VerifyOptions struct {
-	VEXPublicKey       ed25519.PublicKey
-	SLSAPublicKey      ed25519.PublicKey
+	VEXPublicKey       pqc.VerifyingKey
+	SLSAPublicKey      pqc.VerifyingKey
 	ExpectedBinaryPath string
 	AllowUnsignedLocal bool
+	CNSA2Strict        bool
 }
 
 // VerifyResult reports verified CRA bundle metadata on successful verification.
@@ -128,7 +137,7 @@ type genericInTotoStatement struct {
 }
 
 // BuildCRABundle cross-verifies binary, DSSE OpenVEX, Soulcaster SLSA provenance, SBOM, and optional
-// lifecycle risk metadata, then writes a deterministic, atomic .tar.gz CRA evidence bundle.
+// lifecycle risk metadata, then writes a deterministic, atomic .tar.gz CRA evidence bundle (cra-evidence-v2).
 func BuildCRABundle(spec CRABundleSpec) (*CRAManifest, error) {
 	if strings.TrimSpace(spec.BinaryPath) == "" {
 		return nil, errors.New("BinaryPath is required")
@@ -150,8 +159,10 @@ func BuildCRABundle(spec CRABundleSpec) (*CRAManifest, error) {
 		return nil, err
 	}
 
-	// 1. Compute exact SHA-256 of release binary (refusing symlinks & escapes).
-	binarySHA256, err := hashInputFile(spec.WorkspaceRoot, spec.BinaryPath)
+	strict := spec.CNSA2Strict || pqc.IsCNSA2Strict()
+
+	// 1. Compute dual SHA-512 + SHA-256 digests of release binary in a single confined pass.
+	binaryDigests, err := hashInputFileDual(spec.WorkspaceRoot, spec.BinaryPath)
 	if err != nil {
 		return nil, fmt.Errorf("hash release binary: %w", err)
 	}
@@ -191,27 +202,33 @@ func BuildCRABundle(spec CRABundleSpec) (*CRAManifest, error) {
 		return nil, err
 	}
 
-	// 4. Verify VEX DSSE signature & exact subject SHA-256 match.
-	vexPayloadForScan, err := verifyVEXArtifact(vexBytes, spec.VEXPublicKey, binarySHA256, spec.AllowUnsignedLocal)
+	// 4. Verify VEX DSSE signature & fail-closed multi-digest AND match.
+	vexPayloadForScan, err := verifyVEXArtifact(vexBytes, spec.VEXPublicKey, binaryDigests, spec.AllowUnsignedLocal, strict)
 	if err != nil {
 		return nil, err
 	}
 
-	// 5. Verify Soulcaster SLSA .intoto.jsonl DSSE signature & exact subject SHA-256 match.
+	// 5. Verify Soulcaster SLSA .intoto.jsonl DSSE signature & fail-closed multi-digest AND match.
 	slsaPub := spec.SLSAPublicKey
-	if len(slsaPub) == 0 {
+	if slsaPub.IsZero() {
 		slsaPub = spec.VEXPublicKey
 	}
-	slsaPayloadForScan, err := verifySLSAArtifact(slsaBytes, slsaPub, binarySHA256, spec.AllowUnsignedLocal)
+	slsaPayloadForScan, err := verifySLSAArtifact(slsaBytes, slsaPub, binaryDigests, spec.AllowUnsignedLocal, strict)
 	if err != nil {
 		return nil, err
 	}
 
-	// 6. Built-in fail-closed secret scrubbing across all bundle inputs.
+	// 6. Built-in fail-closed secret scrubbing across all bundle inputs (both decoded and raw).
 	if err := ScanForSecrets(EntrySBOM, sbomBytes); err != nil {
 		return nil, err
 	}
+	if err := ScanForSecrets(EntryVEX, vexBytes); err != nil {
+		return nil, err
+	}
 	if err := ScanForSecrets(EntryVEX, vexPayloadForScan); err != nil {
+		return nil, err
+	}
+	if err := ScanForSecrets(EntryProvenance, slsaBytes); err != nil {
 		return nil, err
 	}
 	if err := ScanForSecrets(EntryProvenance, slsaPayloadForScan); err != nil {
@@ -228,7 +245,7 @@ func BuildCRABundle(spec CRABundleSpec) (*CRAManifest, error) {
 		}
 	}
 
-	// 7. Assemble normalized archive entries (stripped of absolute host paths).
+	// 7. Assemble normalized archive entries (stripped of absolute host paths) with SHA-512 artifact digests.
 	entries := map[string][]byte{
 		EntrySBOM:       sbomBytes,
 		EntryVEX:        vexBytes,
@@ -243,8 +260,7 @@ func BuildCRABundle(spec CRABundleSpec) (*CRAManifest, error) {
 
 	artifacts := make(map[string]string, len(entries))
 	for name, content := range entries {
-		sum := sha256.Sum256(content)
-		artifacts[name] = hex.EncodeToString(sum[:])
+		artifacts[name] = pqc.SHA512Hex(content)
 	}
 
 	modTime := resolveDeterministicTime(spec.SourceDateEpoch)
@@ -258,7 +274,8 @@ func BuildCRABundle(spec CRABundleSpec) (*CRAManifest, error) {
 		SchemaVersion:   SchemaVersion,
 		Standards:       standards,
 		SubjectName:     filepath.Base(filepath.Clean(spec.BinaryPath)),
-		SubjectSHA256:   binarySHA256,
+		SubjectSHA512:   binaryDigests.SHA512,
+		SubjectSHA256:   binaryDigests.SHA256,
 		Artifacts:       artifacts,
 		DeferredClauses: deferred,
 		GeneratedAt:     modTime.Format(time.RFC3339),
@@ -279,13 +296,14 @@ func BuildCRABundle(spec CRABundleSpec) (*CRAManifest, error) {
 	return manifest, nil
 }
 
-// VerifyCRABundle verifies an offline CRA evidence bundle against a trusted Ed25519 public key.
+// VerifyCRABundle verifies an offline CRA evidence bundle against a trusted verifying public key.
 // It enforces bounded reads (32 MiB/entry, 128 MiB total), anti-tar-slip path safety, manifest
-// SHA-256 integrity, DSSE signatures, and exact subject-digest consistency.
-func VerifyCRABundle(bundlePath string, pubKey ed25519.PublicKey) (*VerifyResult, error) {
+// digest integrity, DSSE signatures, and fail-closed multi-digest subject consistency.
+func VerifyCRABundle(bundlePath string, pubKey pqc.VerifyingKey) (*VerifyResult, error) {
 	return VerifyCRABundleWithOptions(bundlePath, VerifyOptions{
 		VEXPublicKey:  pubKey,
 		SLSAPublicKey: pubKey,
+		CNSA2Strict:   pqc.IsCNSA2Strict(),
 	})
 }
 
@@ -294,6 +312,8 @@ func VerifyCRABundleWithOptions(bundlePath string, opts VerifyOptions) (*VerifyR
 	if strings.TrimSpace(bundlePath) == "" {
 		return nil, errors.New("bundlePath cannot be empty")
 	}
+
+	strict := opts.CNSA2Strict || pqc.IsCNSA2Strict()
 
 	cleaned := filepath.Clean(bundlePath)
 	fi, err := os.Lstat(cleaned)
@@ -310,11 +330,40 @@ func VerifyCRABundleWithOptions(bundlePath string, opts VerifyOptions) (*VerifyR
 		return nil, fmt.Errorf("%w: compressed bundle exceeds %d bytes", ErrArchiveViolation, MaxArchiveBytes)
 	}
 
-	f, err := os.Open(cleaned)
+	bundleRoot, err := os.OpenRoot(filepath.Dir(cleaned))
+	if err != nil {
+		return nil, fmt.Errorf("open CRA bundle parent %q: %w", filepath.Dir(cleaned), err)
+	}
+	defer bundleRoot.Close()
+
+	bundleBase := filepath.Base(cleaned)
+	rfi, err := bundleRoot.Lstat(bundleBase)
+	if err != nil {
+		return nil, fmt.Errorf("lstat CRA bundle %q: %w", cleaned, err)
+	}
+	if rfi.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("%w: refusing to verify symlink bundle %q", ErrSymlinkViolation, cleaned)
+	}
+	if !rfi.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: bundle %q is not a regular file", ErrArchiveViolation, cleaned)
+	}
+
+	f, err := bundleRoot.Open(bundleBase)
 	if err != nil {
 		return nil, fmt.Errorf("open CRA bundle %q: %w", cleaned, err)
 	}
 	defer f.Close()
+
+	ffi, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("fstat CRA bundle %q: %w", cleaned, err)
+	}
+	if !ffi.Mode().IsRegular() || !os.SameFile(rfi, ffi) {
+		return nil, fmt.Errorf("%w: CRA bundle %q changed during open", ErrSymlinkViolation, cleaned)
+	}
+	if ffi.Size() > MaxArchiveBytes {
+		return nil, fmt.Errorf("%w: compressed bundle exceeds %d bytes", ErrArchiveViolation, MaxArchiveBytes)
+	}
 
 	gzr, err := gzip.NewReader(io.LimitReader(f, MaxArchiveBytes+1))
 	if err != nil {
@@ -371,17 +420,45 @@ func VerifyCRABundleWithOptions(bundlePath string, opts VerifyOptions) (*VerifyR
 	if err := json.Unmarshal(files[EntryManifest], &manifest); err != nil {
 		return nil, fmt.Errorf("%w: invalid manifest.json: %v", ErrArchiveViolation, err)
 	}
-	if manifest.SchemaVersion != SchemaVersion {
-		return nil, fmt.Errorf("%w: unsupported manifest schema_version %q (want %q)", ErrArchiveViolation, manifest.SchemaVersion, SchemaVersion)
+
+	isLegacyV1 := false
+	switch manifest.SchemaVersion {
+	case SchemaVersion:
+		isLegacyV1 = false
+	case LegacySchemaVersionV1:
+		if strict {
+			return nil, fmt.Errorf("%w: legacy %s manifest rejected in CNSA 2.0 strict mode (rebuild with %s)", ErrLegacyRejectedStrict, LegacySchemaVersionV1, SchemaVersion)
+		}
+		isLegacyV1 = true
+	default:
+		return nil, fmt.Errorf("%w: unsupported manifest schema_version %q (want %q or legacy %q)", ErrArchiveViolation, manifest.SchemaVersion, SchemaVersion, LegacySchemaVersionV1)
 	}
-	if !isValidSHA256Hex(strings.ToLower(strings.TrimSpace(manifest.SubjectSHA256))) {
-		return nil, fmt.Errorf("%w: invalid manifest subject_sha256", ErrDigestMismatch)
-	}
+
 	if manifest.SubjectName == "" || strings.ContainsAny(manifest.SubjectName, "/\\") || manifest.SubjectName == "." || manifest.SubjectName == ".." {
 		return nil, fmt.Errorf("%w: invalid manifest subject_name %q", ErrArchiveViolation, manifest.SubjectName)
 	}
 
-	// Check every non-manifest entry is listed in manifest.Artifacts and matches SHA-256.
+	subjectDigests := pqc.DualDigests{
+		SHA512: strings.ToLower(strings.TrimSpace(manifest.SubjectSHA512)),
+		SHA256: strings.ToLower(strings.TrimSpace(manifest.SubjectSHA256)),
+	}
+	if !isLegacyV1 {
+		if !pqc.IsValidSHA512Hex(subjectDigests.SHA512) {
+			return nil, fmt.Errorf("%w: invalid manifest subject_sha512", ErrDigestMismatch)
+		}
+		if subjectDigests.SHA256 != "" && !pqc.IsValidSHA256Hex(subjectDigests.SHA256) {
+			return nil, fmt.Errorf("%w: invalid manifest subject_sha256", ErrDigestMismatch)
+		}
+	} else {
+		if !pqc.IsValidSHA256Hex(subjectDigests.SHA256) {
+			return nil, fmt.Errorf("%w: invalid legacy v1 manifest subject_sha256", ErrDigestMismatch)
+		}
+		if subjectDigests.SHA512 != "" && !pqc.IsValidSHA512Hex(subjectDigests.SHA512) {
+			return nil, fmt.Errorf("%w: invalid manifest subject_sha512", ErrDigestMismatch)
+		}
+	}
+
+	// Check every non-manifest entry is listed in manifest.Artifacts and matches its digest.
 	for name, content := range files {
 		if name == EntryManifest {
 			continue
@@ -390,10 +467,23 @@ func VerifyCRABundleWithOptions(bundlePath string, opts VerifyOptions) (*VerifyR
 		if !ok {
 			return nil, fmt.Errorf("%w: unattested file %q present in archive", ErrArchiveViolation, name)
 		}
-		sum := sha256.Sum256(content)
-		actualHash := hex.EncodeToString(sum[:])
-		if subtle.ConstantTimeCompare([]byte(actualHash), []byte(strings.ToLower(strings.TrimSpace(expectedHash)))) != 1 {
-			return nil, fmt.Errorf("%w: manifest SHA-256 mismatch for %q", ErrDigestMismatch, name)
+		expectedNorm := strings.ToLower(strings.TrimSpace(expectedHash))
+		if !isLegacyV1 {
+			if !pqc.IsValidSHA512Hex(expectedNorm) {
+				return nil, fmt.Errorf("%w: malformed manifest SHA-512 digest for %q", ErrDigestMismatch, name)
+			}
+			actualHash := pqc.SHA512Hex(content)
+			if subtle.ConstantTimeCompare([]byte(actualHash), []byte(expectedNorm)) != 1 {
+				return nil, fmt.Errorf("%w: manifest SHA-512 mismatch for %q", ErrDigestMismatch, name)
+			}
+		} else {
+			if !pqc.IsValidSHA256Hex(expectedNorm) {
+				return nil, fmt.Errorf("%w: malformed legacy manifest SHA-256 digest for %q", ErrDigestMismatch, name)
+			}
+			actualHash := pqc.DualBytesDigests(content).SHA256
+			if subtle.ConstantTimeCompare([]byte(actualHash), []byte(expectedNorm)) != 1 {
+				return nil, fmt.Errorf("%w: legacy manifest SHA-256 mismatch for %q", ErrDigestMismatch, name)
+			}
 		}
 	}
 	// Check every manifest artifact actually exists in archive.
@@ -403,16 +493,24 @@ func VerifyCRABundleWithOptions(bundlePath string, opts VerifyOptions) (*VerifyR
 		}
 	}
 
-	subjectSHA := strings.ToLower(strings.TrimSpace(manifest.SubjectSHA256))
-
-	// If ExpectedBinaryPath was supplied, verify it matches manifest.SubjectSHA256.
+	// If ExpectedBinaryPath was supplied, verify ALL present manifest subject digests against the exact binary bytes.
 	if strings.TrimSpace(opts.ExpectedBinaryPath) != "" {
-		binSHA, err := vex.HashFileSHA256(opts.ExpectedBinaryPath)
+		binDigests, err := pqc.HashFileDual(opts.ExpectedBinaryPath)
 		if err != nil {
 			return nil, fmt.Errorf("hash expected binary: %w", err)
 		}
-		if subtle.ConstantTimeCompare([]byte(binSHA), []byte(subjectSHA)) != 1 {
-			return nil, fmt.Errorf("%w: binary SHA-256 %s != manifest subject SHA-256 %s", ErrDigestMismatch, binSHA, subjectSHA)
+		if subjectDigests.SHA512 != "" && subtle.ConstantTimeCompare([]byte(binDigests.SHA512), []byte(subjectDigests.SHA512)) != 1 {
+			return nil, fmt.Errorf("%w: binary SHA-512 %s != manifest subject SHA-512 %s", ErrDigestMismatch, binDigests.SHA512, subjectDigests.SHA512)
+		}
+		if subjectDigests.SHA256 != "" && subtle.ConstantTimeCompare([]byte(binDigests.SHA256), []byte(subjectDigests.SHA256)) != 1 {
+			return nil, fmt.Errorf("%w: binary SHA-256 %s != manifest subject SHA-256 %s", ErrDigestMismatch, binDigests.SHA256, subjectDigests.SHA256)
+		}
+		// Fill in any missing digest from the real binary so VEX/SLSA dual-digest verification checks both.
+		if subjectDigests.SHA512 == "" {
+			subjectDigests.SHA512 = binDigests.SHA512
+		}
+		if subjectDigests.SHA256 == "" {
+			subjectDigests.SHA256 = binDigests.SHA256
 		}
 	}
 
@@ -421,27 +519,33 @@ func VerifyCRABundleWithOptions(bundlePath string, opts VerifyOptions) (*VerifyR
 		return nil, err
 	}
 
-	// Verify VEX DSSE + subject digest consistency.
-	vexPayload, err := verifyVEXArtifact(files[EntryVEX], opts.VEXPublicKey, subjectSHA, opts.AllowUnsignedLocal)
+	// Verify VEX DSSE + multi-digest AND consistency.
+	vexPayload, err := verifyVEXArtifact(files[EntryVEX], opts.VEXPublicKey, subjectDigests, opts.AllowUnsignedLocal, strict)
 	if err != nil {
 		return nil, err
 	}
 
-	// Verify SLSA provenance DSSE + subject digest consistency.
+	// Verify SLSA provenance DSSE + multi-digest AND consistency.
 	slsaPub := opts.SLSAPublicKey
-	if len(slsaPub) == 0 {
+	if slsaPub.IsZero() {
 		slsaPub = opts.VEXPublicKey
 	}
-	slsaPayload, err := verifySLSAArtifact(files[EntryProvenance], slsaPub, subjectSHA, opts.AllowUnsignedLocal)
+	slsaPayload, err := verifySLSAArtifact(files[EntryProvenance], slsaPub, subjectDigests, opts.AllowUnsignedLocal, strict)
 	if err != nil {
 		return nil, err
 	}
 
-	// Scrub all artifacts for accidentally leaked secrets.
+	// Scrub all artifacts for accidentally leaked secrets (both decoded and raw).
 	if err := ScanForSecrets(EntrySBOM, files[EntrySBOM]); err != nil {
 		return nil, err
 	}
+	if err := ScanForSecrets(EntryVEX, files[EntryVEX]); err != nil {
+		return nil, err
+	}
 	if err := ScanForSecrets(EntryVEX, vexPayload); err != nil {
+		return nil, err
+	}
+	if err := ScanForSecrets(EntryProvenance, files[EntryProvenance]); err != nil {
 		return nil, err
 	}
 	if err := ScanForSecrets(EntryProvenance, slsaPayload); err != nil {
@@ -461,15 +565,22 @@ func VerifyCRABundleWithOptions(bundlePath string, opts VerifyOptions) (*VerifyR
 	return &VerifyResult{
 		Manifest:      &manifest,
 		ArtifactCount: len(manifest.Artifacts),
-		VerifiedVEX:   !opts.AllowUnsignedLocal || len(opts.VEXPublicKey) > 0,
-		VerifiedSLSA:  !opts.AllowUnsignedLocal || len(slsaPub) > 0,
+		VerifiedVEX:   !opts.AllowUnsignedLocal || !opts.VEXPublicKey.IsZero(),
+		VerifiedSLSA:  !opts.AllowUnsignedLocal || !slsaPub.IsZero(),
 	}, nil
 }
 
-func verifyVEXArtifact(vexBytes []byte, pubKey ed25519.PublicKey, expectedSHA256 string, allowUnsigned bool) ([]byte, error) {
-	if !allowUnsigned || len(pubKey) > 0 {
-		stmt, err := vex.VerifySignedOpenVEX(vexBytes, pubKey, expectedSHA256)
+func verifyVEXArtifact(vexBytes []byte, pubKey pqc.VerifyingKey, expectedDigests pqc.DualDigests, allowUnsigned, strict bool) ([]byte, error) {
+	if !allowUnsigned || !pubKey.IsZero() {
+		stmt, err := vex.VerifySignedOpenVEXWithOptions(vexBytes, vex.VerifyVEXOptions{
+			PublicKey:       pubKey,
+			ExpectedDigests: expectedDigests,
+			CNSA2Strict:     strict,
+		})
 		if err != nil {
+			if errors.Is(err, pqc.ErrLegacyRejectedStrict) {
+				return nil, err
+			}
 			if errors.Is(err, vex.ErrSubjectDigestMismatch) {
 				return nil, fmt.Errorf("%w: %v", ErrDigestMismatch, err)
 			}
@@ -489,16 +600,19 @@ func verifyVEXArtifact(vexBytes []byte, pubKey ed25519.PublicKey, expectedSHA256
 	if err != nil {
 		return nil, fmt.Errorf("parse unsigned VEX: %w", err)
 	}
-	if err := vex.VerifyVEXSubjectDigest(stmt, expectedSHA256); err != nil {
+	if err := vex.VerifyVEXSubjectDigest(stmt, expectedDigests, strict); err != nil {
+		if errors.Is(err, pqc.ErrLegacyRejectedStrict) {
+			return nil, err
+		}
 		return nil, fmt.Errorf("%w: %v", ErrDigestMismatch, err)
 	}
 	return payload, nil
 }
 
-func verifySLSAArtifact(slsaBytes []byte, pubKey ed25519.PublicKey, expectedSHA256 string, allowUnsigned bool) ([]byte, error) {
-	line := firstNonEmptyLine(slsaBytes)
-	if len(line) == 0 {
-		return nil, errors.New("SLSA provenance file is empty")
+func verifySLSAArtifact(slsaBytes []byte, pubKey pqc.VerifyingKey, expectedDigests pqc.DualDigests, allowUnsigned, strict bool) ([]byte, error) {
+	line, err := singleNonEmptyLine(slsaBytes)
+	if err != nil {
+		return nil, err
 	}
 
 	var env vex.DSSEEnvelope
@@ -512,7 +626,7 @@ func verifySLSAArtifact(slsaBytes []byte, pubKey ed25519.PublicKey, expectedSHA2
 		if env.Payload == "" {
 			return nil, fmt.Errorf("%w: empty SLSA DSSE payload", ErrSignatureInvalid)
 		}
-		decoded, err := decodeBase64Flexible(env.Payload)
+		decoded, err := pqc.DecodeBase64Flexible(env.Payload)
 		if err != nil {
 			return nil, fmt.Errorf("%w: decode SLSA DSSE payload: %v", ErrSignatureInvalid, err)
 		}
@@ -520,33 +634,45 @@ func verifySLSAArtifact(slsaBytes []byte, pubKey ed25519.PublicKey, expectedSHA2
 			return nil, fmt.Errorf("%w: decoded SLSA payload exceeds %d bytes", ErrArchiveViolation, MaxEntryBytes)
 		}
 
-		if !allowUnsigned || len(pubKey) > 0 {
-			if len(pubKey) != ed25519.PublicKeySize {
-				return nil, fmt.Errorf("%w: valid Ed25519 public key required to verify SLSA provenance", ErrSignatureInvalid)
+		if !allowUnsigned || !pubKey.IsZero() {
+			if err := pubKey.Validate(); err != nil {
+				return nil, fmt.Errorf("%w: valid verifying public key required to verify SLSA provenance: %v", ErrSignatureInvalid, err)
+			}
+			if strict && pubKey.Algorithm() == pqc.AlgEd25519 {
+				return nil, fmt.Errorf("%w: %w", ErrSignatureInvalid, ErrLegacyRejectedStrict)
 			}
 			if len(env.Signatures) == 0 {
 				return nil, fmt.Errorf("%w: SLSA DSSE envelope contains zero signatures", ErrSignatureInvalid)
 			}
+			if len(env.Signatures) > maxDSSESignatures {
+				return nil, fmt.Errorf("%w: SLSA DSSE envelope exceeds maximum signature count (%d)", ErrSignatureInvalid, maxDSSESignatures)
+			}
 			pae := vex.ComputePAE(env.PayloadType, decoded)
 			verified := false
+			var lastStrictErr error
 			for _, s := range env.Signatures {
-				sig, err := decodeBase64Flexible(s.Sig)
-				if err != nil || len(sig) != ed25519.SignatureSize {
+				sig, err := pqc.DecodeBase64Flexible(s.Sig)
+				if err != nil {
 					continue
 				}
-				if ed25519.Verify(pubKey, pae, sig) {
+				if err := pubKey.Verify(pae, sig, strict); err == nil {
 					verified = true
 					break
+				} else if errors.Is(err, pqc.ErrLegacyRejectedStrict) || errors.Is(err, pqc.ErrFIPSModuleIncompatible) {
+					lastStrictErr = err
 				}
 			}
 			if !verified {
+				if lastStrictErr != nil {
+					return nil, fmt.Errorf("%w: %w", ErrSignatureInvalid, lastStrictErr)
+				}
 				return nil, fmt.Errorf("%w: SLSA DSSE signature invalid", ErrSignatureInvalid)
 			}
 		}
 		payloadBytes = decoded
 	} else {
-		if !allowUnsigned {
-			return nil, fmt.Errorf("%w: unsigned SLSA provenance rejected (use --allow-unsigned-local for local dry-run)", ErrSignatureInvalid)
+		if !allowUnsigned || !pubKey.IsZero() {
+			return nil, fmt.Errorf("%w: unsigned SLSA provenance rejected (use --allow-unsigned-local without --pubkey for local dry-run)", ErrSignatureInvalid)
 		}
 		payloadBytes = line
 	}
@@ -566,15 +692,27 @@ func verifySLSAArtifact(slsaBytes []byte, pubKey ed25519.PublicKey, expectedSHA2
 	}
 
 	matched := false
-	for _, s := range stmt.Subject {
-		actual := strings.ToLower(strings.TrimSpace(s.Digest["sha256"]))
-		if isValidSHA256Hex(actual) && subtle.ConstantTimeCompare([]byte(actual), []byte(expectedSHA256)) == 1 {
+	legacyStrictRejected := false
+	for i, s := range stmt.Subject {
+		err := pqc.VerifyDigestSet(s.Digest, expectedDigests, strict)
+		if err == nil {
 			matched = true
-			break
+			continue
+		}
+		if errors.Is(err, pqc.ErrLegacyRejectedStrict) {
+			legacyStrictRejected = true
+			continue
+		}
+		// Fail closed immediately on split-digest poisoning (one digest matches our binary while another disagrees).
+		if pqc.MatchesAnyDigest(s.Digest, expectedDigests) {
+			return nil, fmt.Errorf("%w: SLSA provenance subject[%d] %q failed multi-digest verification: %v", ErrDigestMismatch, i, s.Name, err)
 		}
 	}
 	if !matched {
-		return nil, fmt.Errorf("%w: SLSA provenance subject SHA-256 does not match binary digest %s", ErrDigestMismatch, expectedSHA256)
+		if legacyStrictRejected {
+			return nil, fmt.Errorf("%w: SLSA provenance subject requires sha512 digest in CNSA 2.0 strict mode", ErrLegacyRejectedStrict)
+		}
+		return nil, fmt.Errorf("%w: SLSA provenance subject digest does not match expected binary digests", ErrDigestMismatch)
 	}
 
 	return payloadBytes, nil
@@ -798,6 +936,12 @@ func openInputFileConfined(workspaceRoot, filePath string) (*os.File, func(), er
 			_ = root.Close()
 			return nil, nil, err
 		}
+		ffi, err := f.Stat()
+		if err != nil || !ffi.Mode().IsRegular() || !os.SameFile(fi, ffi) {
+			_ = f.Close()
+			_ = root.Close()
+			return nil, nil, fmt.Errorf("%w: input %q changed during open", ErrSymlinkViolation, rel)
+		}
 		return f, func() {
 			_ = f.Close()
 			_ = root.Close()
@@ -840,24 +984,26 @@ func openInputFileConfined(workspaceRoot, filePath string) (*os.File, func(), er
 		_ = root.Close()
 		return nil, nil, err
 	}
+	ffi, err := f.Stat()
+	if err != nil || !ffi.Mode().IsRegular() || !os.SameFile(lfi, ffi) {
+		_ = f.Close()
+		_ = root.Close()
+		return nil, nil, fmt.Errorf("%w: input %q changed during open", ErrSymlinkViolation, cleaned)
+	}
 	return f, func() {
 		_ = f.Close()
 		_ = root.Close()
 	}, nil
 }
 
-func hashInputFile(workspaceRoot, filePath string) (string, error) {
+func hashInputFileDual(workspaceRoot, filePath string) (pqc.DualDigests, error) {
 	f, cleanup, err := openInputFileConfined(workspaceRoot, filePath)
 	if err != nil {
-		return "", err
+		return pqc.DualDigests{}, err
 	}
 	defer cleanup()
 
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
+	return pqc.HashReaderDual(f)
 }
 
 func readInputFileBounded(workspaceRoot, filePath string, maxBytes int64) ([]byte, error) {
@@ -980,42 +1126,26 @@ func (c *countingLimitReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func firstNonEmptyLine(data []byte) []byte {
+func singleNonEmptyLine(data []byte) ([]byte, error) {
 	scanner := bufio.NewScanner(bytes.NewReader(data))
 	scanner.Buffer(make([]byte, 64*1024), int(MaxEntryBytes)+1024)
+	var first []byte
 	for scanner.Scan() {
 		line := bytes.TrimSpace(scanner.Bytes())
-		if len(line) > 0 {
-			out := make([]byte, len(line))
-			copy(out, line)
-			return out
+		if len(line) == 0 {
+			continue
 		}
-	}
-	return bytes.TrimSpace(data)
-}
-
-func decodeBase64Flexible(s string) ([]byte, error) {
-	if b, err := base64.StdEncoding.DecodeString(s); err == nil {
-		return b, nil
-	}
-	if b, err := base64.RawStdEncoding.DecodeString(s); err == nil {
-		return b, nil
-	}
-	if b, err := base64.URLEncoding.DecodeString(s); err == nil {
-		return b, nil
-	}
-	return base64.RawURLEncoding.DecodeString(s)
-}
-
-func isValidSHA256Hex(s string) bool {
-	if len(s) != 64 {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
-			return false
+		if len(first) > 0 {
+			return nil, fmt.Errorf("%w: SLSA provenance file contains multiple non-empty JSONL lines (single statement required)", ErrArchiveViolation)
 		}
+		first = make([]byte, len(line))
+		copy(first, line)
 	}
-	return true
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("%w: reading SLSA provenance: %v", ErrArchiveViolation, err)
+	}
+	if len(first) == 0 {
+		return nil, errors.New("SLSA provenance file is empty")
+	}
+	return first, nil
 }

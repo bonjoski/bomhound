@@ -53,7 +53,7 @@ Usage:
 Subcommands:
   enrich [flags]       Enrich CycloneDX SBOMs with legal attribution and optional CycloneDX 1.6 AI-BOM metadata
   explain [topic]      Explain attribution, cyclonedx, apache-4c, dmca-1202, or sbom (--why / --json)
-  vex [flags]          Generate, DSSE-sign, and verify OpenVEX v0.2.0 statements bound to artifact SHA-256
+  vex [flags]          Generate, ML-DSA-87 DSSE-sign, and verify OpenVEX v0.2.0 statements bound to dual SHA-512+SHA-256 digests
   bundle [flags]       Assemble and verify offline EU CRA (BS EN 40000-1-1 / 1-2) lifecycle evidence bundles
   version              Print version information and exit
 

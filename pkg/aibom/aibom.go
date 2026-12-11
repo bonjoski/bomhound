@@ -46,6 +46,7 @@ type AIComponentDescriptor struct {
 	Type          string            `yaml:"type" json:"type"` // "machine-learning-model" | "mcp-server" | "agent-runtime"
 	Version       string            `yaml:"version" json:"version"`
 	Provider      string            `yaml:"provider,omitempty" json:"provider,omitempty"`
+	SHA512        string            `yaml:"sha512,omitempty" json:"sha512,omitempty"`
 	ModelDigest   string            `yaml:"sha256,omitempty" json:"sha256,omitempty"`
 	AirGapCapable bool              `yaml:"airgap_capable" json:"airgap_capable"`
 	License       string            `yaml:"license,omitempty" json:"license,omitempty"`
@@ -174,6 +175,9 @@ func (c *AIBOMConfig) Validate() error {
 			return fmt.Errorf("components[%d] (%s): unsupported type %q (expected %q, %q, or %q)",
 				i, comp.Name, comp.Type, TypeMLModel, TypeMCPServer, TypeAgentRuntime)
 		}
+		if comp.SHA512 != "" && !isValidSHA512Hex(strings.ToLower(strings.TrimSpace(comp.SHA512))) {
+			return fmt.Errorf("components[%d] (%s): sha512 must be a valid 128-character hex digest", i, comp.Name)
+		}
 		if comp.ModelDigest != "" && !isValidSHA256Hex(strings.ToLower(strings.TrimSpace(comp.ModelDigest))) {
 			return fmt.Errorf("components[%d] (%s): sha256 must be a valid 64-character hex digest", i, comp.Name)
 		}
@@ -270,13 +274,20 @@ func buildCDXComponent(desc AIComponentDescriptor) cdx.Component {
 		}
 	}
 
-	if desc.ModelDigest != "" {
-		hashes := []cdx.Hash{
-			{
-				Algorithm: cdx.HashAlgoSHA256,
-				Value:     strings.ToLower(strings.TrimSpace(desc.ModelDigest)),
-			},
-		}
+	var hashes []cdx.Hash
+	if compSHA512 := strings.ToLower(strings.TrimSpace(desc.SHA512)); compSHA512 != "" {
+		hashes = append(hashes, cdx.Hash{
+			Algorithm: cdx.HashAlgoSHA512,
+			Value:     compSHA512,
+		})
+	}
+	if compSHA256 := strings.ToLower(strings.TrimSpace(desc.ModelDigest)); compSHA256 != "" {
+		hashes = append(hashes, cdx.Hash{
+			Algorithm: cdx.HashAlgoSHA256,
+			Value:     compSHA256,
+		})
+	}
+	if len(hashes) > 0 {
 		comp.Hashes = &hashes
 	}
 
@@ -331,6 +342,19 @@ func buildCDXComponent(desc AIComponentDescriptor) cdx.Component {
 	}
 
 	return comp
+}
+
+func isValidSHA512Hex(s string) bool {
+	if len(s) != 128 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }
 
 func isValidSHA256Hex(s string) bool {

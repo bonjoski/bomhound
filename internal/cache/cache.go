@@ -1,7 +1,7 @@
 package cache
 
 import (
-	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -329,7 +329,7 @@ type dirEntry struct {
 }
 
 func (c *Cache) hashKey(key string) string {
-	sum := sha256.Sum256([]byte(strings.TrimSpace(key)))
+	sum := sha512.Sum512([]byte(strings.TrimSpace(key)))
 	return hex.EncodeToString(sum[:])
 }
 
