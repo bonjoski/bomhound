@@ -7,15 +7,17 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-  id-token: write
-  packages: write
-  attestations: write
+  contents: read
 
 jobs:
   release:
     name: Build, Sign & Publish Release
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      packages: write
+      attestations: write
     steps:
       - name: Checkout Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -41,13 +43,22 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Generate CycloneDX SBOM
-        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
-        with:
-          format: cyclonedx-json
-          output-file: dist/bomhound.cdx.json
-
       - name: Attest Build Provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: 'dist/*.tar.gz'
+
+  sbom-release:
+    needs: [release]
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    uses: bonjoski/.github/.github/workflows/bom-release.yml@221990f7fede186eea2d1a017372e8cd476cf1eb
+    with:
+      repo_slug: bomhound
+      kit_ref: "221990f7fede186eea2d1a017372e8cd476cf1eb"
+      verify_git_signature: true
+      enable_cosign: true
+      enable_github_attestation: true
+      publish_github_release: true
