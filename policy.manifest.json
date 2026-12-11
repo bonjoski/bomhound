@@ -4,7 +4,7 @@
   "epvp_version": "1.0",
   "tool": "bomhound",
   "display_name": "Bomhound CycloneDX SBOM & License Attribution",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "CycloneDX SBOM generator, legal license attribution verifier, and vanity-domain provenance resolver.",
   "category": "supply_chain",
   "documentation_url": "https://github.com/bonjoski/bomhound/blob/main/README.md",
