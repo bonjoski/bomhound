@@ -1,32 +1,48 @@
 package main
 
 import (
+	"flag"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 
 	"github.com/bonjoski/bomhound/pkg/ux"
 )
 
 func runExplain(args []string, stdout, stderr io.Writer) int {
-	asJSON := false
-	showWhy := false
-	topic := "attribution"
+	if len(args) == 1 && args[0] == "help" {
+		_, _ = fmt.Fprintln(stdout, "Usage: bomhound explain [attribution|cyclonedx|apache-4c|dmca-1202|sbom] [--why] [--json]")
+		return 0
+	}
 
-	for _, a := range args {
-		switch a {
-		case "--json":
-			asJSON = true
-		case "--why":
-			showWhy = true
-		case "-h", "--help", "help":
-			_, _ = fmt.Fprintln(stdout, "Usage: bomhound explain [attribution|cyclonedx|apache-4c|dmca-1202|sbom] [--why] [--json]")
-			return 0
-		default:
-			if !strings.HasPrefix(a, "-") {
-				topic = strings.ToLower(strings.TrimSpace(a))
-			}
+	fs := flag.NewFlagSet("bomhound explain", flag.ContinueOnError)
+	jsonFlag := fs.Bool("json", false, "Emit structured UB-CLI-v2 FixForwardError JSON")
+	whyFlag := fs.Bool("why", false, "Show progressive-disclosure context")
+
+	reordered := reorderFlagsBeforePositional(args, map[string]bool{
+		"json": true, "why": true, "h": true, "help": true,
+	})
+	if handled, code := parseFlagSetSafe(fs, reordered, "bomhound explain", func(w io.Writer) {
+		_, _ = fmt.Fprintln(w, "Usage: bomhound explain [attribution|cyclonedx|apache-4c|dmca-1202|sbom] [--why] [--json]")
+	}, stdout, stderr); handled {
+		return code
+	}
+
+	jsonSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "json" {
+			jsonSet = true
 		}
+	})
+	asJSON := *jsonFlag
+	if !jsonSet {
+		asJSON = strings.EqualFold(strings.TrimSpace(os.Getenv("BOMHOUND_OUTPUT")), "json")
+	}
+	showWhy := *whyFlag
+	topic := "attribution"
+	if fs.NArg() > 0 {
+		topic = strings.ToLower(strings.TrimSpace(fs.Arg(0)))
 	}
 
 	switch topic {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,27 +16,30 @@ import (
 )
 
 func runVEX(args []string) int {
-	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
-		printVEXUsage()
+	return runVEXIO(args, os.Stdout, os.Stderr)
+}
+
+func runVEXIO(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 || (len(args) == 1 && args[0] == "help") {
+		printVEXUsage(stdout)
 		return 0
 	}
 
 	subcmd := args[0]
 	switch subcmd {
 	case "kernel":
-		return runVEXKernel(args[1:])
+		return runVEXKernelIO(args[1:], stdout, stderr)
 	default:
 		if strings.HasPrefix(subcmd, "-") {
-			return runVEXDirect(args)
+			return runVEXDirectIO(args, stdout, stderr)
 		}
-		fmt.Fprintf(os.Stderr, "Unknown vex subcommand: %s\n", subcmd)
-		printVEXUsage()
-		return 1
+		fmt.Fprintf(stderr, "Error: unknown vex subcommand %q (run `bomhound vex --help`)\n", subcmd)
+		return 2
 	}
 }
 
-func printVEXUsage() {
-	fmt.Println(`bomhound vex — OpenVEX Statement Generator & CNSA 2.0 ML-DSA-87 DSSE Attestation Signer/Verifier
+func printVEXUsage(w io.Writer) {
+	_, _ = fmt.Fprintln(w, `bomhound vex — OpenVEX Statement Generator & CNSA 2.0 ML-DSA-87 DSSE Attestation Signer/Verifier
 
 Usage:
   bomhound vex --binary <path> --sign [flags]
@@ -71,7 +75,7 @@ Kernel Reachability Subcommand (bomhound vex kernel):
   --locksmith-session  Optional LOCKSMITH_SESSION_ID for Locksmith UDS DSSE signing`)
 }
 
-func runVEXDirect(args []string) int {
+func runVEXDirectIO(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("bomhound vex", flag.ContinueOnError)
 	doSign := fs.Bool("sign", false, "Sign OpenVEX v0.2.0 in an ML-DSA-87 DSSE v1 / in-toto v1.0 envelope bound to --binary")
 	doVerify := fs.Bool("verify", false, "Verify a DSSE-signed OpenVEX envelope against --pubkey and --binary")
@@ -86,11 +90,14 @@ func runVEXDirect(args []string) int {
 	locksmithSession := fs.String("locksmith-session", "", "Optional LOCKSMITH_SESSION_ID for Locksmith UDS DSSE signing")
 	product := fs.String("product", "", "Product package URL or name")
 	author := fs.String("author", "bomhound-vex / sovereign-agent-security", "OpenVEX document author")
+	_ = fs.Bool("json", false, "Emit structured UB-CLI-v2 FixForwardError JSON on stderr failures")
+	_ = fs.Bool("why", false, "Include progressive-disclosure context on stderr failures")
 
-	if err := fs.Parse(reorderFlagsBeforePositional(args, map[string]bool{
-		"sign": true, "verify": true, "cnsa2-strict": true,
-	})); err != nil {
-		return 1
+	reordered := reorderFlagsBeforePositional(args, map[string]bool{
+		"sign": true, "verify": true, "cnsa2-strict": true, "json": true, "why": true, "h": true, "help": true,
+	})
+	if handled, code := parseFlagSetSafe(fs, reordered, "bomhound vex", printVEXUsage, stdout, stderr); handled {
+		return code
 	}
 
 	if *doSign && *doVerify {
@@ -238,7 +245,7 @@ func runVEXDirect(args []string) int {
 	return 0
 }
 
-func runVEXKernel(args []string) int {
+func runVEXKernelIO(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("bomhound vex kernel", flag.ContinueOnError)
 	kconfigPath := fs.String("kconfig", "", "Path to Linux kernel .config file")
 	elfPath := fs.String("elf", "", "Path to uncompressed vmlinux ELF binary")
@@ -251,9 +258,14 @@ func runVEXKernel(args []string) int {
 	pubkeyOutPath := fs.String("pubkey-out", "", "Path to write ML-DSA-87 public key PEM")
 	locksmithSocket := fs.String("locksmith-socket", "", "Optional LOCKSMITH_SOCKET path for DSSE signing")
 	locksmithSession := fs.String("locksmith-session", "", "Optional LOCKSMITH_SESSION_ID for Locksmith UDS DSSE signing")
+	_ = fs.Bool("json", false, "Emit structured UB-CLI-v2 FixForwardError JSON on stderr failures")
+	_ = fs.Bool("why", false, "Include progressive-disclosure context on stderr failures")
 
-	if err := fs.Parse(args); err != nil {
-		return 1
+	reordered := reorderFlagsBeforePositional(args, map[string]bool{
+		"sign": true, "json": true, "why": true, "h": true, "help": true,
+	})
+	if handled, code := parseFlagSetSafe(fs, reordered, "bomhound vex kernel", printVEXUsage, stdout, stderr); handled {
+		return code
 	}
 
 	if *kconfigPath == "" && *elfPath == "" && *kallsymsPath == "" {

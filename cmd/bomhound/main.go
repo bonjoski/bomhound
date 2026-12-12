@@ -4,6 +4,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -26,21 +27,11 @@ func main() {
 		Level: slog.LevelInfo,
 	})))
 
-	outputDir := flag.String("output-dir", "output", "Directory to save enriched SBOMs")
-	inPlace := flag.Bool("in-place", false, "Overwrite input SBOM files in-place")
-	concurrency := flag.Int("concurrency", 5, "Number of concurrent workers")
-	configPath := flag.String("config", "", "Path to configuration file (.bomhound.yaml)")
-	cacheFlag := flag.String("cache", "", "Path to cache JSON file (defaults to ~/.cache/bomhound/cache.json)")
-	locksmithKey := flag.String("locksmith-key", "", "Key name for GitHub token in Locksmith vault (overrides config)")
-	tokenStdin := flag.Bool("token-stdin", false, "Read GitHub token from standard input")
-	showVersion := flag.Bool("version", false, "Print version information and exit")
-	flag.BoolVar(showVersion, "v", false, "Print version information and exit (shorthand)")
-	showWhy := flag.Bool("why", false, "Show progressive-disclosure Apache-2.0 §4c / 17 U.S.C. §1202 context")
-	jsonErrors := flag.Bool("json", false, "Emit structured UB-CLI-v2 FixForwardError JSON on stderr failures")
+	os.Exit(runCLI(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
+}
 
-	flag.CommandLine.SetOutput(os.Stdout)
-	flag.Usage = func() {
-		fmt.Println(`bomhound — High-performance CycloneDX SBOM Legal Attribution & EU CRA Evidence Engine
+func printRootUsage(w io.Writer, fs *flag.FlagSet) {
+	_, _ = fmt.Fprintln(w, `bomhound — High-performance CycloneDX SBOM Legal Attribution & EU CRA Evidence Engine
 
 Usage:
   bomhound [flags] <sbom-file-or-dir>
@@ -55,43 +46,80 @@ Subcommands:
   explain [topic]      Explain attribution, cyclonedx, apache-4c, dmca-1202, or sbom (--why / --json)
   vex [flags]          Generate, ML-DSA-87 DSSE-sign, and verify OpenVEX v0.2.0 statements bound to dual SHA-512+SHA-256 digests
   bundle [flags]       Assemble and verify offline EU CRA (BS EN 40000-1-1 / 1-2) lifecycle evidence bundles
+  policy [subcmd]      Emit PPMS v1 manifest or validate EPVP v1 policy envelopes
   version              Print version information and exit
 
 Flags:`)
-		flag.PrintDefaults()
+	if fs != nil {
+		prev := fs.Output()
+		fs.SetOutput(w)
+		fs.PrintDefaults()
+		fs.SetOutput(prev)
+	}
+}
+
+func runCLI(cliArgs []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if len(cliArgs) > 0 {
+		switch cliArgs[0] {
+		case "enrich":
+			return runEnrichIO(cliArgs[1:], stdout, stderr)
+		case "vex":
+			return runVEXIO(cliArgs[1:], stdout, stderr)
+		case "bundle":
+			return runBundleIO(cliArgs[1:], stdout, stderr)
+		case "explain":
+			return runExplain(cliArgs[1:], stdout, stderr)
+		case "policy":
+			return runPolicyIO(cliArgs[1:], stdin, stdout, stderr)
+		}
 	}
 
-	if len(os.Args) > 1 && os.Args[1] == "enrich" {
-		os.Exit(runEnrich(os.Args[2:]))
-	}
-	if len(os.Args) > 1 && os.Args[1] == "vex" {
-		os.Exit(runVEX(os.Args[2:]))
-	}
-	if len(os.Args) > 1 && os.Args[1] == "bundle" {
-		os.Exit(runBundle(os.Args[2:]))
-	}
-	if len(os.Args) > 1 && os.Args[1] == "explain" {
-		os.Exit(runExplain(os.Args[2:], os.Stdout, os.Stderr))
-	}
-	if len(os.Args) > 1 && os.Args[1] == "policy" {
-		os.Exit(runPolicy(os.Args[2:]))
+	fs := flag.NewFlagSet("bomhound", flag.ContinueOnError)
+	outputDir := fs.String("output-dir", "output", "Directory to save enriched SBOMs")
+	inPlace := fs.Bool("in-place", false, "Overwrite input SBOM files in-place")
+	concurrency := fs.Int("concurrency", 5, "Number of concurrent workers")
+	configPath := fs.String("config", "", "Path to configuration file (.bomhound.yaml)")
+	cacheFlag := fs.String("cache", "", "Path to cache JSON file (defaults to ~/.cache/bomhound/cache.json)")
+	locksmithKey := fs.String("locksmith-key", "", "Key name for GitHub token in Locksmith vault (overrides config)")
+	tokenStdin := fs.Bool("token-stdin", false, "Read GitHub token from standard input")
+	showVersion := fs.Bool("version", false, "Print version information and exit")
+	fs.BoolVar(showVersion, "v", false, "Print version information and exit (shorthand)")
+	showWhy := fs.Bool("why", false, "Show progressive-disclosure Apache-2.0 §4c / 17 U.S.C. §1202 context")
+	jsonErrors := fs.Bool("json", false, "Emit structured UB-CLI-v2 FixForwardError JSON on stderr failures")
+
+	reordered := reorderFlagsBeforePositional(cliArgs, map[string]bool{
+		"in-place": true, "token-stdin": true, "version": true, "v": true, "why": true, "json": true, "h": true, "help": true,
+	})
+	if handled, code := parseFlagSetSafe(fs, reordered, "bomhound", func(w io.Writer) {
+		printRootUsage(w, fs)
+	}, stdout, stderr); handled {
+		return code
 	}
 
-	flag.Parse()
+	jsonFlagSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "json" {
+			jsonFlagSet = true
+		}
+	})
+	asJSONErr := *jsonErrors
+	if !jsonFlagSet {
+		asJSONErr = wantsBomhoundJSON(nil, os.Getenv)
+	}
 
 	if *showVersion {
-		fmt.Printf("bomhound %s\n", bomhound.FormattedVersion())
-		os.Exit(0)
+		_, _ = fmt.Fprintf(stdout, "bomhound %s\n", bomhound.FormattedVersion())
+		return 0
 	}
 
-	args := flag.Args()
+	args := fs.Args()
 	if len(args) > 0 && args[0] == "version" {
-		fmt.Printf("bomhound %s\n", bomhound.FormattedVersion())
-		os.Exit(0)
+		_, _ = fmt.Fprintf(stdout, "bomhound %s\n", bomhound.FormattedVersion())
+		return 0
 	}
 	if len(args) > 0 && args[0] == "help" {
-		flag.Usage()
-		os.Exit(0)
+		printRootUsage(stdout, fs)
+		return 0
 	}
 	filePath := "."
 	if len(args) > 0 {
@@ -99,17 +127,21 @@ Flags:`)
 	}
 
 	// Detect if input should be read from STDIN (pipe mode)
-	isStdin := filePath == "-" || (len(args) == 0 && !term.IsTerminal(int(os.Stdin.Fd())))
+	stdinIsTerm := false
+	if f, ok := stdin.(*os.File); ok {
+		stdinIsTerm = term.IsTerminal(int(f.Fd()))
+	}
+	isStdin := filePath == "-" || (len(args) == 0 && !stdinIsTerm)
 	if err := auth.ValidateStdinMode(*tokenStdin, isStdin); err != nil {
 		slog.Error("Invalid standard input flags", "error", err)
-		os.Exit(1)
+		return 1
 	}
 
 	// Load configuration
 	cfg, err := config.LoadConfig(*configPath)
 	if err != nil {
 		slog.Error("Failed to load configuration", "error", err)
-		os.Exit(1)
+		return 1
 	}
 
 	// Get GitHub Token via hardware-bound Locksmith vault (or stdin/gh fallback)
@@ -136,8 +168,8 @@ Flags:`)
 			References:     []string{"CWE-526", "CWE-798"},
 			ExitCode:       2,
 		}
-		_ = ffe.Render(os.Stderr, *jsonErrors, *showWhy)
-		os.Exit(2)
+		_ = ffe.Render(stderr, asJSONErr, *showWhy)
+		return 2
 	}
 
 	// Initialize Cache with pre-embedded mappings and atomic persistence
@@ -174,26 +206,26 @@ Flags:`)
 
 	// 1. Process STDIN Stream Mode (UNIX Pipe)
 	if isStdin {
-		stats, err := e.EnrichStream(ctx, os.Stdin, os.Stdout)
+		stats, err := e.EnrichStream(ctx, stdin, stdout)
 		if err != nil {
 			slog.Error("Stream enrichment failed", "error", err)
-			os.Exit(1)
+			return 1
 		}
 		slog.Info("Stream enrichment complete", "found", stats.Found, "missing", stats.Missing)
 
 		// Compliance gates
 		if cfg.Compliance.FailOnMissing && stats.Missing > 0 {
 			slog.Error("Compliance policy failed: missing copyrights detected", "missing", stats.Missing)
-			os.Exit(5)
+			return 5
 		}
-		return
+		return 0
 	}
 
 	// 2. Process File / Directory Mode
 	inputFiles, err := utils.FindSBOMFiles(filePath)
 	if err != nil {
 		slog.Error("Failed to find input files", "error", err)
-		os.Exit(1)
+		return 1
 	}
 
 	if len(inputFiles) == 0 {
@@ -207,8 +239,8 @@ Flags:`)
 			References:     []string{"docs/use-cases/01-sbom-license-enrichment.md"},
 			ExitCode:       1,
 		}
-		_ = ffe.Render(os.Stderr, *jsonErrors, *showWhy)
-		os.Exit(1)
+		_ = ffe.Render(stderr, asJSONErr, *showWhy)
+		return 1
 	}
 	slog.Info("Found input files", "count", len(inputFiles))
 
@@ -314,8 +346,8 @@ Flags:`)
 			References:     []string{"https://www.apache.org/licenses/LICENSE-2.0#redistribution", "https://www.law.cornell.edu/uscode/text/17/1202"},
 			ExitCode:       5,
 		}
-		_ = ffe.Render(os.Stderr, *jsonErrors, *showWhy)
-		os.Exit(5)
+		_ = ffe.Render(stderr, asJSONErr, *showWhy)
+		return 5
 	}
 	if cfg.Compliance.MinCoveragePercent > 0 && total > 0 && rate < cfg.Compliance.MinCoveragePercent {
 		ffe := &ux.FixForwardError{
@@ -328,7 +360,8 @@ Flags:`)
 			References:     []string{"https://www.apache.org/licenses/LICENSE-2.0#redistribution"},
 			ExitCode:       5,
 		}
-		_ = ffe.Render(os.Stderr, *jsonErrors, *showWhy)
-		os.Exit(5)
+		_ = ffe.Render(stderr, asJSONErr, *showWhy)
+		return 5
 	}
+	return 0
 }

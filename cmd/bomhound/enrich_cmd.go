@@ -23,8 +23,12 @@ import (
 )
 
 func runEnrich(args []string) int {
-	if len(args) > 0 && (args[0] == "help" || args[0] == "--help" || args[0] == "-h") {
-		printEnrichUsage()
+	return runEnrichIO(args, os.Stdout, os.Stderr)
+}
+
+func runEnrichIO(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 1 && args[0] == "help" {
+		printEnrichUsage(stdout)
 		return 0
 	}
 
@@ -40,11 +44,14 @@ func runEnrich(args []string) int {
 	cacheFlag := fs.String("cache", "", "Path to cache JSON file")
 	locksmithKey := fs.String("locksmith-key", "", "Key name for GitHub token in Locksmith vault")
 	tokenStdin := fs.Bool("token-stdin", false, "Read GitHub token from standard input")
+	_ = fs.Bool("json", false, "Emit structured UB-CLI-v2 FixForwardError JSON on stderr failures")
+	_ = fs.Bool("why", false, "Include progressive-disclosure context on stderr failures")
 
-	if err := fs.Parse(reorderFlagsBeforePositional(args, map[string]bool{
-		"in-place": true, "offline": true, "token-stdin": true,
-	})); err != nil {
-		return 1
+	reordered := reorderFlagsBeforePositional(args, map[string]bool{
+		"in-place": true, "offline": true, "token-stdin": true, "json": true, "why": true, "h": true, "help": true,
+	})
+	if handled, code := parseFlagSetSafe(fs, reordered, "bomhound enrich", printEnrichUsage, stdout, stderr); handled {
+		return code
 	}
 
 	inFile := *inputPath
@@ -52,9 +59,8 @@ func runEnrich(args []string) int {
 		inFile = fs.Arg(0)
 	}
 	if inFile == "" {
-		fmt.Fprintln(os.Stderr, "Error: --input <sbom.cdx.json> (or positional SBOM path) is required")
-		printEnrichUsage()
-		return 1
+		fmt.Fprintln(stderr, "Error: --input <sbom.cdx.json> (or positional SBOM path) is required (run `bomhound enrich --help`)")
+		return 2
 	}
 
 	var aiCfg *aibom.AIBOMConfig
@@ -150,8 +156,8 @@ func runEnrich(args []string) int {
 	return 0
 }
 
-func printEnrichUsage() {
-	fmt.Println(`bomhound enrich — CycloneDX Legal Attribution & AI-BOM Enrichment
+func printEnrichUsage(w io.Writer) {
+	_, _ = fmt.Fprintln(w, `bomhound enrich — CycloneDX Legal Attribution & AI-BOM Enrichment
 
 Usage:
   bomhound enrich --input <sbom.cdx.json> [--ai-bom .ai-bom.yaml] --output <enriched.cdx.json>
@@ -297,7 +303,7 @@ func reorderFlagsBeforePositional(args []string, boolFlags map[string]bool) []st
 				continue
 			}
 			name := strings.TrimLeft(arg, "-")
-			if !boolFlags[name] && i+1 < len(args) {
+			if !boolFlags[name] && i+1 < len(args) && args[i+1] != "--" {
 				flags = append(flags, args[i+1])
 				i++
 			}

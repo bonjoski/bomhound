@@ -4,6 +4,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -13,8 +14,12 @@ import (
 )
 
 func runBundle(args []string) int {
-	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
-		printBundleUsage()
+	return runBundleIO(args, os.Stdout, os.Stderr)
+}
+
+func runBundleIO(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 || (len(args) == 1 && args[0] == "help") {
+		printBundleUsage(stdout)
 		return 0
 	}
 
@@ -34,25 +39,31 @@ func runBundle(args []string) int {
 	workspaceRoot := fs.String("root", "", "Optional workspace root directory for os.OpenRoot confinement")
 	allowUnsigned := fs.Bool("allow-unsigned-local", false, "Allow unsigned local attestations (dry-run only; default fail-closed)")
 	cnsa2Strict := fs.Bool("cnsa2-strict", false, "Reject legacy v1 manifests, Ed25519 signatures, and SHA-256-only digests (also BOMHOUND_CNSA2_STRICT=1)")
+	_ = fs.Bool("json", false, "Emit structured UB-CLI-v2 FixForwardError JSON on stderr failures")
+	_ = fs.Bool("why", false, "Include progressive-disclosure context on stderr failures")
 
 	boolFlags := map[string]bool{
 		"cra":                  true,
 		"verify":               true,
 		"allow-unsigned-local": true,
 		"cnsa2-strict":         true,
+		"json":                 true,
+		"why":                  true,
+		"h":                    true,
+		"help":                 true,
 	}
-	if err := fs.Parse(reorderFlagsBeforePositional(args, boolFlags)); err != nil {
-		return 1
+	reordered := reorderFlagsBeforePositional(args, boolFlags)
+	if handled, code := parseFlagSetSafe(fs, reordered, "bomhound bundle", printBundleUsage, stdout, stderr); handled {
+		return code
 	}
 
 	if *doCRA && *doVerify {
-		fmt.Fprintln(os.Stderr, "Error: --cra and --verify are mutually exclusive")
+		fmt.Fprintln(stderr, "Error: --cra and --verify are mutually exclusive")
 		return 1
 	}
 	if !*doCRA && !*doVerify {
-		fmt.Fprintln(os.Stderr, "Error: specify --cra to assemble a bundle or --verify to verify one")
-		printBundleUsage()
-		return 1
+		fmt.Fprintln(stderr, "Error: specify --cra to assemble a bundle or --verify to verify one (run `bomhound bundle --help`)")
+		return 2
 	}
 
 	var vexPub pqc.VerifyingKey
@@ -133,8 +144,8 @@ func runBundle(args []string) int {
 	return 0
 }
 
-func printBundleUsage() {
-	fmt.Println(`bomhound bundle — Offline EU CRA (BS EN 40000-1-1 / 1-2) Lifecycle Evidence Bundler (CNSA 2.0)
+func printBundleUsage(w io.Writer) {
+	_, _ = fmt.Fprintln(w, `bomhound bundle — Offline EU CRA (BS EN 40000-1-1 / 1-2) Lifecycle Evidence Bundler (CNSA 2.0)
 
 Usage:
   bomhound bundle --cra --binary <bin> --sbom <sbom.cdx.json> --vex <vex.dsse.json> \
