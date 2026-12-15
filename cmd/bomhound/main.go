@@ -36,18 +36,30 @@ func printRootUsage(w io.Writer, fs *flag.FlagSet) {
 Usage:
   bomhound [flags] <sbom-file-or-dir>
   cat sbom.json | bomhound [flags] > enriched.json
-  bomhound enrich --input <sbom.cdx.json> [--ai-bom .ai-bom.yaml] --output <enriched.cdx.json>
-  bomhound explain [attribution|cyclonedx|apache-4c|dmca-1202|sbom] [--why] [--json]
-  bomhound vex [--sign --binary <bin> | --verify --binary <bin> --pubkey <pub.pem> | kernel] [flags]
-  bomhound bundle [--cra | --verify] [flags]
+  bomhound <command> [flags]
 
-Subcommands:
+Everyday Attribution:
   enrich [flags]       Enrich CycloneDX SBOMs with legal attribution and optional CycloneDX 1.6 AI-BOM metadata
-  explain [topic]      Explain attribution, cyclonedx, apache-4c, dmca-1202, or sbom (--why / --json)
-  vex [flags]          Generate, ML-DSA-87 DSSE-sign, and verify OpenVEX v0.2.0 statements bound to dual SHA-512+SHA-256 digests
+  cache <subcmd>       Inspect, vacuum, or clean the per-key content-addressed XDG cache (~/.cache/bomhound)
+
+CRA & VEX Attestation:
+  vex [flags]          Generate, ML-DSA-87 DSSE-sign, and verify OpenVEX v0.2.0 statements (dual SHA-512+SHA-256)
   bundle [flags]       Assemble and verify offline EU CRA (BS EN 40000-1-1 / 1-2) lifecycle evidence bundles
   policy [subcmd]      Emit PPMS v1 manifest or validate EPVP v1 policy envelopes
+
+Diagnose & Learn:
+  doctor [flags]       Check Locksmith auth, CNSA 2.0 posture, and XDG cache health [--json] [--fix]
+  explain [topic]      Explain attribution, cyclonedx, apache-4c, dmca-1202, or sbom (--why / --json)
+  completion <shell>   Generate shell completion scripts (bash, zsh, fish)
   version              Print version information and exit
+
+Start Here:
+  1. bomhound doctor
+  2. bomhound enrich --offline --input sbom.cdx.json --ai-bom .ai-bom.yaml --output enriched.cdx.json
+  3. bomhound explain attribution --why
+
+Exit Codes:
+  0  ok | 1  runtime error | 2  usage/flag error | 5  compliance gate error | 10  verification/policy denial
 
 Flags:`)
 	if fs != nil {
@@ -62,33 +74,50 @@ func runCLI(cliArgs []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(cliArgs) > 0 {
 		switch cliArgs[0] {
 		case "enrich":
-			return runEnrichIO(cliArgs[1:], stdout, stderr)
+			return runEnrichIO(cliArgs[1:], stdin, stdout, stderr)
 		case "vex":
 			return runVEXIO(cliArgs[1:], stdout, stderr)
 		case "bundle":
 			return runBundleIO(cliArgs[1:], stdout, stderr)
+		case "doctor":
+			return runDoctorIO(cliArgs[1:], stdout, stderr)
+		case "cache":
+			return runCacheIO(cliArgs[1:], stdout, stderr)
 		case "explain":
 			return runExplain(cliArgs[1:], stdout, stderr)
 		case "policy":
 			return runPolicyIO(cliArgs[1:], stdin, stdout, stderr)
+		case "completion":
+			return runCompletionIO(cliArgs[1:], stdout, stderr)
 		}
 	}
 
 	fs := flag.NewFlagSet("bomhound", flag.ContinueOnError)
 	outputDir := fs.String("output-dir", "output", "Directory to save enriched SBOMs")
+	fs.StringVar(outputDir, "o", "output", "Alias for --output-dir")
 	inPlace := fs.Bool("in-place", false, "Overwrite input SBOM files in-place")
+	fs.BoolVar(inPlace, "i", false, "Alias for --in-place")
 	concurrency := fs.Int("concurrency", 5, "Number of concurrent workers")
+	fs.IntVar(concurrency, "c", 5, "Alias for --concurrency")
 	configPath := fs.String("config", "", "Path to configuration file (.bomhound.yaml)")
-	cacheFlag := fs.String("cache", "", "Path to cache JSON file (defaults to ~/.cache/bomhound/cache.json)")
+	cacheFlag := fs.String("cache", "", "Path to legacy monolithic cache JSON file (default: per-key XDG store under ~/.cache/bomhound)")
 	locksmithKey := fs.String("locksmith-key", "", "Key name for GitHub token in Locksmith vault (overrides config)")
 	tokenStdin := fs.Bool("token-stdin", false, "Read GitHub token from standard input")
+	dryRun := fs.Bool("dry-run", false, "Preview enrichment plan without writing or overwriting files")
+	diffMode := fs.Bool("diff", false, "Print per-file target diff summary to stderr without mutating inputs")
+	nonInteractive := fs.Bool("non-interactive", false, "Fail fast with exit 2 if required input is missing on a TTY")
+	quiet := fs.Bool("quiet", false, "Suppress informational summaries on stderr")
+	fs.BoolVar(quiet, "q", false, "Alias for --quiet")
 	showVersion := fs.Bool("version", false, "Print version information and exit")
 	fs.BoolVar(showVersion, "v", false, "Print version information and exit (shorthand)")
 	showWhy := fs.Bool("why", false, "Show progressive-disclosure Apache-2.0 §4c / 17 U.S.C. §1202 context")
-	jsonErrors := fs.Bool("json", false, "Emit structured UB-CLI-v2 FixForwardError JSON on stderr failures")
+	jsonFlag := fs.Bool("json", false, "Emit structured JSON report/errors")
+	fs.BoolVar(jsonFlag, "j", false, "Alias for --json")
 
 	reordered := reorderFlagsBeforePositional(cliArgs, map[string]bool{
-		"in-place": true, "token-stdin": true, "version": true, "v": true, "why": true, "json": true, "h": true, "help": true,
+		"in-place": true, "i": true, "token-stdin": true, "dry-run": true, "diff": true,
+		"non-interactive": true, "quiet": true, "q": true, "version": true, "v": true,
+		"why": true, "json": true, "j": true, "h": true, "help": true,
 	})
 	if handled, code := parseFlagSetSafe(fs, reordered, "bomhound", func(w io.Writer) {
 		printRootUsage(w, fs)
@@ -96,24 +125,27 @@ func runCLI(cliArgs []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return code
 	}
 
-	jsonFlagSet := false
-	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "json" {
-			jsonFlagSet = true
-		}
-	})
-	asJSONErr := *jsonErrors
+	jsonFlagSet := flagWasExplicit(fs, "json", "j")
+	asJSON := *jsonFlag
 	if !jsonFlagSet {
-		asJSONErr = wantsBomhoundJSON(nil, os.Getenv)
+		asJSON = wantsBomhoundJSON(nil, os.Getenv)
 	}
 
 	if *showVersion {
+		if asJSON {
+			writeJSONStdout(stdout, map[string]string{"tool": "bomhound", "version": bomhound.FormattedVersion()})
+			return 0
+		}
 		_, _ = fmt.Fprintf(stdout, "bomhound %s\n", bomhound.FormattedVersion())
 		return 0
 	}
 
 	args := fs.Args()
 	if len(args) > 0 && args[0] == "version" {
+		if asJSON {
+			writeJSONStdout(stdout, map[string]string{"tool": "bomhound", "version": bomhound.FormattedVersion()})
+			return 0
+		}
 		_, _ = fmt.Fprintf(stdout, "bomhound %s\n", bomhound.FormattedVersion())
 		return 0
 	}
@@ -121,27 +153,37 @@ func runCLI(cliArgs []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		printRootUsage(stdout, fs)
 		return 0
 	}
-	filePath := "."
-	if len(args) > 0 {
-		filePath = args[0]
-	}
 
 	// Detect if input should be read from STDIN (pipe mode)
 	stdinIsTerm := false
 	if f, ok := stdin.(*os.File); ok {
 		stdinIsTerm = term.IsTerminal(int(f.Fd()))
 	}
+	if *nonInteractive && len(args) == 0 && stdinIsTerm {
+		return emitFixForward(stderr, asJSON, *showWhy, "BOMHOUND_NON_INTERACTIVE_NO_INPUT",
+			"No SBOM input path provided in --non-interactive mode with TTY stdin",
+			"bomhound --input sbom.cdx.json --output enriched.cdx.json",
+			"Pass a file/directory argument or pipe CycloneDX JSON over stdin.",
+			"", 2)
+	}
+
+	filePath := "."
+	if len(args) > 0 {
+		filePath = args[0]
+	}
+
 	isStdin := filePath == "-" || (len(args) == 0 && !stdinIsTerm)
 	if err := auth.ValidateStdinMode(*tokenStdin, isStdin); err != nil {
-		slog.Error("Invalid standard input flags", "error", err)
-		return 1
+		return emitFixForward(stderr, asJSON, *showWhy, "BOMHOUND_STDIN_COLLISION",
+			err.Error(), "cat sbom.cdx.json | bomhound -",
+			"Cannot read both --token-stdin and CycloneDX SBOM from standard input simultaneously.", "", 2)
 	}
 
 	// Load configuration
 	cfg, err := config.LoadConfig(*configPath)
 	if err != nil {
-		slog.Error("Failed to load configuration", "error", err)
-		return 1
+		return emitFixForward(stderr, asJSON, *showWhy, "BOMHOUND_CONFIG_ERROR",
+			fmt.Sprintf("Failed to load configuration: %v", err), "bomhound explain sbom --why", "", "", 1)
 	}
 
 	// Get GitHub Token via hardware-bound Locksmith vault (or stdin/gh fallback)
@@ -156,23 +198,18 @@ func runCLI(cliArgs []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	token, err := auth.GetGitHubToken(ctx, auth.TokenOptions{
 		LocksmithKey: key,
 		TokenStdin:   *tokenStdin,
+		Stdin:        stdin,
 	})
 	if err != nil {
-		ffe := &ux.FixForwardError{
-			Tool:           "bomhound",
-			Code:           "BOMHOUND_AUTH_REQUIRED",
-			Summary:        fmt.Sprintf("Authentication failed: %v", err),
-			RemediationCmd: "locksmith add GH-Read",
-			WhyOneLiner:    "Bomhound fetches tokens from Locksmith, --token-stdin, or `gh auth token` (never plaintext env vars).",
-			DeepWhy:        "Reading GITHUB_TOKEN from ambient environment variables leaks credentials into /proc tables, subshells, and AI agent transcripts. Store a read-only PAT in Locksmith or pipe via --token-stdin in CI.",
-			References:     []string{"CWE-526", "CWE-798"},
-			ExitCode:       2,
-		}
-		_ = ffe.Render(stderr, asJSONErr, *showWhy)
-		return 2
+		return emitFixForward(stderr, asJSON, *showWhy, "BOMHOUND_AUTH_REQUIRED",
+			fmt.Sprintf("Authentication failed: %v", err),
+			"locksmith add GH-Read",
+			"Bomhound fetches tokens from Locksmith, --token-stdin, or `gh auth token` (never plaintext env vars).",
+			"Reading GITHUB_TOKEN from ambient environment variables leaks credentials into /proc tables, subshells, and AI agent transcripts. Store a read-only PAT in Locksmith or pipe via --token-stdin in CI.",
+			2)
 	}
 
-	// Initialize Cache with pre-embedded mappings and atomic persistence
+	// Initialize Cache with pre-embedded mappings and XDG per-key content-addressed dir store.
 	c, err := bomhound.GetDefaultCache()
 	if err != nil || c == nil {
 		c = cache.New()
@@ -182,16 +219,12 @@ func runCLI(cliArgs []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			slog.Warn("Failed to initialize cache directory", "dir", cfg.Cache.Dir, "error", err)
 		}
 	}
-	cachePath := *cacheFlag
-	if cachePath == "" && cfg.Cache.Dir != "" {
-		cachePath = filepath.Join(cfg.Cache.Dir, "cache.json")
-	}
-	if cachePath != "" {
-		if err := c.Load(cachePath); err != nil {
+	if *cacheFlag != "" {
+		if err := c.Load(*cacheFlag); err != nil {
 			slog.Warn("Failed to load local cache", "error", err)
 		}
 		defer func() {
-			if err := c.Save(cachePath); err != nil {
+			if err := c.Save(*cacheFlag); err != nil {
 				slog.Error("Failed to save cache", "error", err)
 			}
 		}()
@@ -229,20 +262,17 @@ func runCLI(cliArgs []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 
 	if len(inputFiles) == 0 {
-		ffe := &ux.FixForwardError{
-			Tool:           "bomhound",
-			Code:           "BOMHOUND_NO_INPUT_FILES",
-			Summary:        "No CycloneDX .json or .xml SBOM files found at target path",
-			RemediationCmd: "bomhound explain sbom --why",
-			WhyOneLiner:    "Pass a CycloneDX SBOM file, a directory containing SBOMs, or `-` to stream via stdin.",
-			DeepWhy:        "Generate a CycloneDX SBOM first (e.g. `syft . -o cyclonedx-json=sbom.cdx.json`) and then run `bomhound --in-place sbom.cdx.json` to enrich multi-author copyrights.",
-			References:     []string{"docs/use-cases/01-sbom-license-enrichment.md"},
-			ExitCode:       1,
-		}
-		_ = ffe.Render(stderr, asJSONErr, *showWhy)
-		return 1
+		return emitFixForward(stderr, asJSON, *showWhy,
+			"BOMHOUND_NO_INPUT_FILES",
+			"No CycloneDX .json or .xml SBOM files found at target path",
+			"bomhound explain sbom --why",
+			"Pass a CycloneDX SBOM file, a directory containing SBOMs, or `-` to stream via stdin.",
+			"Generate a CycloneDX SBOM first (e.g. `syft . -o cyclonedx-json=sbom.cdx.json`) and then run `bomhound --in-place sbom.cdx.json` to enrich multi-author copyrights.",
+			1)
 	}
-	slog.Info("Found input files", "count", len(inputFiles))
+	if !*quiet {
+		slog.Info("Found input files", "count", len(inputFiles))
+	}
 
 	// Aggregated Statistics
 	totalFound := 0
@@ -250,6 +280,7 @@ func runCLI(cliArgs []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	type fileStats struct {
 		filename string
+		target   string
 		found    int
 		missing  int
 		stats    *enricher.Stats
@@ -265,6 +296,16 @@ func runCLI(cliArgs []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			outputPath = filepath.Join(*outputDir, filename)
 		}
 
+		if *dryRun || *diffMode {
+			_, _ = fmt.Fprintf(stderr, "[DRY-RUN] %s -> %s (no files modified)\n", inputPath, outputPath)
+			perFileStats = append(perFileStats, fileStats{
+				filename: filename,
+				target:   outputPath,
+				stats:    &enricher.Stats{},
+			})
+			continue
+		}
+
 		// Run Enrichment
 		stats, err := e.Enrich(ctx, inputPath, outputPath)
 		if err != nil {
@@ -276,92 +317,111 @@ func runCLI(cliArgs []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		totalMissing += stats.Missing
 		perFileStats = append(perFileStats, fileStats{
 			filename: filename,
+			target:   outputPath,
 			found:    stats.Found,
 			missing:  stats.Missing,
 			stats:    stats,
 		})
-		slog.Info("Saved enriched SBOM", "path", outputPath)
-	}
-
-	// Display per-file statistics on Stderr
-	fmt.Fprintln(os.Stderr, "\n========================================")
-	fmt.Fprintln(os.Stderr, "Per-SBOM Statistics")
-	fmt.Fprintln(os.Stderr, "========================================")
-	for _, fs := range perFileStats {
-		total := fs.found + fs.missing
-		successRate := 0.0
-		if total > 0 {
-			successRate = float64(fs.found) / float64(total) * 100
-		}
-		fmt.Fprintf(os.Stderr, "%-30s  Found: %4d  Missing: %4d  Success: %5.1f%%\n",
-			fs.filename, fs.found, fs.missing, successRate)
-
-		if fs.missing > 0 {
-			if fs.stats.SkippedExcluded > 0 {
-				fmt.Fprintf(os.Stderr, "  └─ Skipped (Excluded Policy): %4d\n", fs.stats.SkippedExcluded)
-			}
-			if fs.stats.SkippedRPM > 0 {
-				fmt.Fprintf(os.Stderr, "  └─ Skipped (RPM):             %4d\n", fs.stats.SkippedRPM)
-			}
-			if fs.stats.SkippedNonGitHub > 0 {
-				fmt.Fprintf(os.Stderr, "  └─ Skipped (Non-GitHub):      %4d\n", fs.stats.SkippedNonGitHub)
-			}
-			if fs.stats.FailedCopyright > 0 {
-				fmt.Fprintf(os.Stderr, "  └─ Failed (No Copyright):     %4d\n", fs.stats.FailedCopyright)
-			}
-			if fs.stats.FailedResolution > 0 {
-				fmt.Fprintf(os.Stderr, "  └─ Failed (No Resolution):    %4d\n", fs.stats.FailedResolution)
-			}
+		if !*quiet {
+			slog.Info("Saved enriched SBOM", "path", outputPath)
 		}
 	}
 
-	fmt.Fprintln(os.Stderr, "\n========================================")
-	fmt.Fprintln(os.Stderr, "Combined Statistics")
-	fmt.Fprintln(os.Stderr, "========================================")
-	fmt.Fprintf(os.Stderr, "Total Copyrights Found:   %d\n", totalFound)
-	fmt.Fprintf(os.Stderr, "Total Copyrights Missing: %d\n", totalMissing)
+	// Display per-file statistics on Stderr unless quiet or JSON stdout is requested.
+	if !*quiet && !asJSON {
+		fmt.Fprintln(stderr, "\n========================================")
+		fmt.Fprintln(stderr, "Per-SBOM Statistics")
+		fmt.Fprintln(stderr, "========================================")
+		for _, fs := range perFileStats {
+			total := fs.found + fs.missing
+			successRate := 0.0
+			if total > 0 {
+				successRate = float64(fs.found) / float64(total) * 100
+			}
+			fmt.Fprintf(stderr, "%-30s  Found: %4d  Missing: %4d  Success: %5.1f%%\n",
+				fs.filename, fs.found, fs.missing, successRate)
+
+			if fs.missing > 0 {
+				if fs.stats.SkippedExcluded > 0 {
+					fmt.Fprintf(stderr, "  └─ Skipped (Excluded Policy): %4d\n", fs.stats.SkippedExcluded)
+				}
+				if fs.stats.SkippedRPM > 0 {
+					fmt.Fprintf(stderr, "  └─ Skipped (RPM):             %4d\n", fs.stats.SkippedRPM)
+				}
+				if fs.stats.SkippedNonGitHub > 0 {
+					fmt.Fprintf(stderr, "  └─ Skipped (Non-GitHub):      %4d\n", fs.stats.SkippedNonGitHub)
+				}
+				if fs.stats.FailedCopyright > 0 {
+					fmt.Fprintf(stderr, "  └─ Failed (No Copyright):     %4d\n", fs.stats.FailedCopyright)
+				}
+				if fs.stats.FailedResolution > 0 {
+					fmt.Fprintf(stderr, "  └─ Failed (No Resolution):    %4d\n", fs.stats.FailedResolution)
+				}
+			}
+		}
+
+		fmt.Fprintln(stderr, "\n========================================")
+		fmt.Fprintln(stderr, "Combined Statistics")
+		fmt.Fprintln(stderr, "========================================")
+		fmt.Fprintf(stderr, "Total Copyrights Found:   %d\n", totalFound)
+		fmt.Fprintf(stderr, "Total Copyrights Missing: %d\n", totalMissing)
+	}
 	total := totalFound + totalMissing
 	rate := 0.0
 	if total > 0 {
 		rate = float64(totalFound) / float64(total) * 100
-		fmt.Fprintf(os.Stderr, "Overall Success Rate:     %.1f%%\n", rate)
+		if !*quiet && !asJSON {
+			fmt.Fprintf(stderr, "Overall Success Rate:     %.1f%%\n", rate)
+		}
 	}
 
-	fmt.Fprint(os.Stderr, "\n"+ux.FormatEnrichmentSummary(ux.EnrichmentSummary{
-		FilesProcessed: len(perFileStats),
-		Found:          totalFound,
-		Missing:        totalMissing,
-		OutputTarget:   *outputDir,
-	}, *showWhy))
+	if !*quiet && !asJSON {
+		fmt.Fprint(stderr, "\n"+ux.FormatEnrichmentSummary(ux.EnrichmentSummary{
+			FilesProcessed: len(perFileStats),
+			Found:          totalFound,
+			Missing:        totalMissing,
+			OutputTarget:   *outputDir,
+		}, *showWhy))
+	}
 
 	// Compliance Gate Checks (Exit code 5)
-	if cfg.Compliance.FailOnMissing && totalMissing > 0 {
-		ffe := &ux.FixForwardError{
-			Tool:           "bomhound",
-			Code:           "BOMHOUND_COMPLIANCE_GATE_FAILED",
-			Summary:        fmt.Sprintf("Compliance gate paused: %d component(s) missing copyright attribution", totalMissing),
-			RemediationCmd: "bomhound explain attribution --why",
-			WhyOneLiner:    "Missing copyright attributions can violate Apache-2.0 §4c and 17 U.S.C. §1202 redistribution rules.",
-			DeepWhy:        "Review unmatched PURLs in .bomhound.yaml (add vanity_urls for custom Go domains or exclude internal private modules) and re-run bomhound.",
-			References:     []string{"https://www.apache.org/licenses/LICENSE-2.0#redistribution", "https://www.law.cornell.edu/uscode/text/17/1202"},
-			ExitCode:       5,
-		}
-		_ = ffe.Render(stderr, asJSONErr, *showWhy)
-		return 5
+	if !*dryRun && !*diffMode && cfg.Compliance.FailOnMissing && totalMissing > 0 {
+		return emitFixForward(stderr, asJSON, *showWhy,
+			"BOMHOUND_COMPLIANCE_GATE_FAILED",
+			fmt.Sprintf("Compliance gate paused: %d component(s) missing copyright attribution", totalMissing),
+			"bomhound explain attribution --why",
+			"Missing copyright attributions can violate Apache-2.0 §4c and 17 U.S.C. §1202 redistribution rules.",
+			"Review unmatched PURLs in .bomhound.yaml (add vanity_urls for custom Go domains or exclude internal private modules) and re-run bomhound.",
+			5)
 	}
-	if cfg.Compliance.MinCoveragePercent > 0 && total > 0 && rate < cfg.Compliance.MinCoveragePercent {
-		ffe := &ux.FixForwardError{
-			Tool:           "bomhound",
-			Code:           "BOMHOUND_COMPLIANCE_COVERAGE_BELOW_MIN",
-			Summary:        fmt.Sprintf("Compliance gate paused: %.1f%% copyright coverage is below required %.1f%%", rate, cfg.Compliance.MinCoveragePercent),
-			RemediationCmd: "bomhound explain apache-4c --why",
-			WhyOneLiner:    "Your .bomhound.yaml enforces a minimum copyright coverage threshold for release SBOMs.",
-			DeepWhy:        "Add custom vanity_urls or internal exclude rules in .bomhound.yaml to resolve remaining components before release.",
-			References:     []string{"https://www.apache.org/licenses/LICENSE-2.0#redistribution"},
-			ExitCode:       5,
+	if !*dryRun && !*diffMode && cfg.Compliance.MinCoveragePercent > 0 && total > 0 && rate < cfg.Compliance.MinCoveragePercent {
+		return emitFixForward(stderr, asJSON, *showWhy,
+			"BOMHOUND_COMPLIANCE_COVERAGE_BELOW_MIN",
+			fmt.Sprintf("Compliance gate paused: %.1f%% copyright coverage is below required %.1f%%", rate, cfg.Compliance.MinCoveragePercent),
+			"bomhound explain apache-4c --why",
+			"Your .bomhound.yaml enforces a minimum copyright coverage threshold for release SBOMs.",
+			"Add custom vanity_urls or internal exclude rules in .bomhound.yaml to resolve remaining components before release.",
+			5)
+	}
+	if asJSON {
+		files := make([]map[string]any, 0, len(perFileStats))
+		for _, item := range perFileStats {
+			files = append(files, map[string]any{
+				"file":    item.filename,
+				"target":  item.target,
+				"found":   item.found,
+				"missing": item.missing,
+			})
 		}
-		_ = ffe.Render(stderr, asJSONErr, *showWhy)
-		return 5
+		writeJSONStdout(stdout, map[string]any{
+			"status":          "ok",
+			"dry_run":         *dryRun || *diffMode,
+			"files_processed": len(perFileStats),
+			"found":           totalFound,
+			"missing":         totalMissing,
+			"coverage_pct":    rate,
+			"files":           files,
+		})
 	}
 	return 0
 }

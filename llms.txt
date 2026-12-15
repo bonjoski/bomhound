@@ -1,18 +1,30 @@
 # Bomhound
 
-> High-performance CLI and Go library for enriching CycloneDX SBOMs with unabridged copyright notices and legal attribution (Apache 2.0 §4c / 17 U.S.C. § 1202).
+> High-performance CLI and Go library for enriching CycloneDX SBOMs with unabridged copyright notices, CycloneDX 1.6 AI-BOM metadata, ML-DSA-87 DSSE OpenVEX attestations, and offline EU CRA evidence bundles (Apache 2.0 §4c / 17 U.S.C. § 1202).
 
 ## Core Capabilities
-- Legal Attribution Compliance: Solves Apache 2.0 §4c and 17 U.S.C. § 1202 by preserving unabridged author copyright statements.
-- CycloneDX Standards Compliant: Uses official `cyclonedx-go` serializers to emit standardized `Evidence.Copyright` structures.
-- Vanity URL Resolution: Maps Go vanity domains (`k8s.io/*`, `golang.org/x/*`, `gopkg.in/*`) and NPM registries back to true git repositories.
-- Content-Addressed Local Cache: Eliminates network rate limits with local SHA-256 license caching.
+- **Legal Attribution Compliance:** Preserves unabridged multi-author author copyright statements in CycloneDX `Evidence.Copyright` (Apache 2.0 §4c / 17 U.S.C. § 1202).
+- **CycloneDX 1.6 AI-BOM (`--ai-bom`):** Confined via `os.OpenRoot` (`--root`), injects AI models/MCP components without mutating existing hashes or copyrights.
+- **Vanity URL Resolution:** Maps Go vanity domains (`k8s.io/*`, `golang.org/x/*`, `gopkg.in/*`) and npm registries back to upstream git repositories (default concurrency: 5 workers).
+- **Per-Key Content-Addressed XDG Cache:** Stores SHA-512 hashed per-PURL entries atomically under `~/.cache/bomhound/entries/` (`0700`/`0600`) to avoid lock contention across `$N=8` concurrent agents.
+- **CNSA 2.0 OpenVEX & EU CRA Bundles:** Default-strict ML-DSA-87 + dual `SHA-512`/`SHA-256` verification (opt-out flags `--allow-legacy-ed25519` / `--allow-cra-v1` / `--skip-binary-check` emit `WARN:` on stderr; blocked if `BOMHOUND_CNSA2_STRICT=1` or `--cnsa2-strict`).
 
-## CLI Usage
-- `bomhound enrich --input <sbom.json> --output <enriched.json>`: Injects legal copyright notices into CycloneDX SBOM.
-- `bomhound resolve --domain <package>`: Resolves custom vanity domain to upstream git repository.
-- `bomhound parse --file <license-file>`: Parses raw license file and extracts author lines.
+## Live CLI Subcommands
+- `bomhound enrich --input <sbom.json> [--ai-bom .ai-bom.yaml] [--offline] --output <enriched.json>`: Enriches CycloneDX SBOMs and injects AI-BOM metadata.
+- `bomhound vex --binary <bin> --sign (--key <priv.pem> | --ephemeral-key) --output <vex.dsse.json>`: Signs OpenVEX v0.2.0 in an ML-DSA-87 DSSE envelope; `--verify` verifies against `--binary` and `--pubkey`.
+- `bomhound vex kernel --kconfig <path> [--elf <vmlinux>] [--kallsyms <path>]`: Generates kernel reachability OpenVEX documents.
+- `bomhound bundle --cra ...` / `bomhound bundle --verify --binary <bin> --pubkey <pub.pem> <bundle.tar.gz>`: Assembles and verifies offline EU CRA `cra-evidence-v2` `.tar.gz` bundles (`exit 10` on digest/signature/legacy denial).
+- `bomhound doctor [--json] [--fix]`: Audits auth readiness, CNSA 2.0 posture, SSRF/`os.OpenRoot` guards, and `~/.cache/bomhound/` permissions.
+- `bomhound cache <inspect|vacuum|clean> [--dir <path>] [--json]`: Inspects, vacuums stale temp/lock or expired negative entries, or cleans `~/.cache/bomhound/`.
+- `bomhound explain [attribution|cyclonedx|apache-4c|dmca-1202|sbom] [--why] [--json]`: Explains compliance and attestation concepts.
+- `bomhound policy <manifest|validate --stdin>`: Emits PPMS v1 manifest JSON or validates EPVP v1 policy envelopes over stdin.
+- `bomhound completion <bash|zsh|fish>` & `bomhound version`: Generates shell completions or prints version.
+
+## Exit Codes & Pipe Safety
+- `0`: ok | `1`: runtime/I/O error | `2`: usage/flag error | `5`: compliance gate failure | `10`: signature, digest, or CNSA 2.0 policy denial.
+- All flag parse errors write exclusively to `stderr` (never `stdout`) so UNIX SBOM pipes are never corrupted; `--json` / `BOMHOUND_OUTPUT=json` emits structured `UB-CLI-v2` `FixForwardError` JSON on `stderr`.
 
 ## Key Files & Paths
-- Local Cache: `~/.bomhound/cache/`
+- Local Cache: `~/.cache/bomhound/` (`entries/<sha512>.json`, mode `0700`/`0600`)
+- Trusted Config: `~/.config/bomhound/config.{yaml,yml}` (or explicit `--config`)
 - Documentation: README.md & AGENTS.md

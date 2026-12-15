@@ -20,47 +20,84 @@ import (
 	"github.com/bonjoski/bomhound/internal/resolver"
 	"github.com/bonjoski/bomhound/pkg/aibom"
 	"github.com/bonjoski/bomhound/pkg/bomhound"
+	"golang.org/x/term"
 )
 
 func runEnrich(args []string) int {
-	return runEnrichIO(args, os.Stdout, os.Stderr)
+	return runEnrichIO(args, os.Stdin, os.Stdout, os.Stderr)
 }
 
-func runEnrichIO(args []string, stdout, stderr io.Writer) int {
-	if len(args) == 1 && args[0] == "help" {
+func runEnrichIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if len(args) == 1 && isBomhoundHelpArg(args[0]) {
 		printEnrichUsage(stdout)
 		return 0
 	}
 
 	fs := flag.NewFlagSet("bomhound enrich", flag.ContinueOnError)
 	inputPath := fs.String("input", "", "Path to input CycloneDX SBOM JSON/XML file (or '-' for stdin)")
-	outputPath := fs.String("output", "", "Path to write enriched CycloneDX SBOM (default: stdout when stdin, else required unless --in-place)")
+	fs.StringVar(inputPath, "i", "", "Alias for --input")
+	outputPath := fs.String("output", "", "Path to write enriched CycloneDX SBOM (default: stdout)")
+	fs.StringVar(outputPath, "o", "", "Alias for --output")
 	inPlace := fs.Bool("in-place", false, "Overwrite input SBOM file in-place")
 	aiBomPath := fs.String("ai-bom", "", "Optional path to .ai-bom.yaml for CycloneDX 1.6 AI-BOM component injection")
 	rootDir := fs.String("root", "", "Workspace root directory for os.OpenRoot confinement of --ai-bom")
 	offline := fs.Bool("offline", false, "Skip remote copyright lookups (inject AI-BOM metadata offline)")
 	concurrency := fs.Int("concurrency", 5, "Number of concurrent workers")
+	fs.IntVar(concurrency, "c", 5, "Alias for --concurrency")
 	configPath := fs.String("config", "", "Path to configuration file (.bomhound.yaml)")
-	cacheFlag := fs.String("cache", "", "Path to cache JSON file")
+	cacheFlag := fs.String("cache", "", "Path to legacy cache JSON file (default: ~/.cache/bomhound)")
 	locksmithKey := fs.String("locksmith-key", "", "Key name for GitHub token in Locksmith vault")
 	tokenStdin := fs.Bool("token-stdin", false, "Read GitHub token from standard input")
-	_ = fs.Bool("json", false, "Emit structured UB-CLI-v2 FixForwardError JSON on stderr failures")
-	_ = fs.Bool("why", false, "Include progressive-disclosure context on stderr failures")
+	dryRun := fs.Bool("dry-run", false, "Preview enrichment plan without mutating target files")
+	diffMode := fs.Bool("diff", false, "Show summary diff preview on stderr without overwriting files")
+	nonInteractive := fs.Bool("non-interactive", false, "Fail fast with exit 2 if input is missing or stdin is a TTY")
+	quiet := fs.Bool("quiet", false, "Suppress non-error informational output")
+	fs.BoolVar(quiet, "q", false, "Alias for --quiet")
+	jsonFlag := fs.Bool("json", false, "Emit structured JSON report/errors (when --output is set or on failures)")
+	fs.BoolVar(jsonFlag, "j", false, "Alias for --json")
+	showWhy := fs.Bool("why", false, "Include progressive-disclosure context on stderr failures")
 
 	reordered := reorderFlagsBeforePositional(args, map[string]bool{
-		"in-place": true, "offline": true, "token-stdin": true, "json": true, "why": true, "h": true, "help": true,
+		"in-place": true, "offline": true, "token-stdin": true, "dry-run": true, "diff": true,
+		"non-interactive": true, "quiet": true, "q": true, "json": true, "j": true,
+		"why": true, "h": true, "help": true,
 	})
 	if handled, code := parseFlagSetSafe(fs, reordered, "bomhound enrich", printEnrichUsage, stdout, stderr); handled {
 		return code
+	}
+
+	jsonSet := flagWasExplicit(fs, "json", "j")
+	asJSON := *jsonFlag
+	if !jsonSet {
+		asJSON = wantsBomhoundJSON(nil, os.Getenv)
 	}
 
 	inFile := *inputPath
 	if inFile == "" && fs.NArg() > 0 {
 		inFile = fs.Arg(0)
 	}
+	stdinIsTerm := false
+	if f, ok := stdin.(*os.File); ok {
+		stdinIsTerm = term.IsTerminal(int(f.Fd()))
+	}
 	if inFile == "" {
-		fmt.Fprintln(stderr, "Error: --input <sbom.cdx.json> (or positional SBOM path) is required (run `bomhound enrich --help`)")
-		return 2
+		return emitFixForward(stderr, asJSON, *showWhy, "BOMHOUND_ENRICH_MISSING_INPUT",
+			"--input <sbom.cdx.json> (or positional SBOM path) is required",
+			"bomhound enrich --offline --input sbom.cdx.json --output enriched.cdx.json",
+			"Specify a CycloneDX JSON/XML input path or pass '-' for stdin.", "", 2)
+	}
+	if *nonInteractive && inFile == "-" && stdinIsTerm {
+		return emitFixForward(stderr, asJSON, *showWhy, "BOMHOUND_NON_INTERACTIVE_NO_INPUT",
+			"stdin ('-') cannot be empty TTY in --non-interactive mode",
+			"cat sbom.cdx.json | bomhound enrich --offline -i - -o enriched.cdx.json",
+			"Pipe CycloneDX SBOM bytes into stdin or pass a file path.", "", 2)
+	}
+	if !*offline {
+		if err := auth.ValidateStdinMode(*tokenStdin, inFile == "-"); err != nil {
+			return emitFixForward(stderr, asJSON, *showWhy, "BOMHOUND_STDIN_COLLISION",
+				err.Error(), "cat sbom.cdx.json | bomhound enrich --offline -i -",
+				"Cannot read both --token-stdin and CycloneDX SBOM from standard input simultaneously.", "", 2)
+		}
 	}
 
 	var aiCfg *aibom.AIBOMConfig
@@ -68,8 +105,9 @@ func runEnrichIO(args []string, stdout, stderr io.Writer) int {
 		var err error
 		aiCfg, err = loadAIBOMConfined(*rootDir, *aiBomPath)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error loading AI-BOM config: %v\n", err)
-			return 1
+			return emitFixForward(stderr, asJSON, *showWhy, "BOMHOUND_AIBOM_ERROR",
+				fmt.Sprintf("Error loading AI-BOM config: %v", err),
+				"bomhound explain sbom --why", "", "", 1)
 		}
 	}
 
@@ -79,18 +117,21 @@ func runEnrichIO(args []string, stdout, stderr io.Writer) int {
 	}
 
 	// Parse input SBOM (from stdin or file).
-	cdxBOM, cdxFormat, err := parseEnrichInput(inFile)
+	cdxBOM, cdxFormat, err := parseEnrichInput(inFile, stdin)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error parsing input SBOM: %v\n", err)
-		return 1
+		return emitFixForward(stderr, asJSON, *showWhy, "BOMHOUND_PARSE_ERROR",
+			fmt.Sprintf("Error parsing input SBOM: %v", err),
+			"bomhound explain cyclonedx --why", "", "", 1)
 	}
 
+	var stats enricher.Stats
 	// Online copyright enrichment unless --offline is specified.
 	if !*offline {
 		cfg, err := config.LoadConfig(*configPath)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error loading config: %v\n", err)
-			return 1
+			return emitFixForward(stderr, asJSON, *showWhy, "BOMHOUND_CONFIG_ERROR",
+				fmt.Sprintf("Error loading config: %v", err),
+				"bomhound explain sbom --why", "", "", 1)
 		}
 		key := *locksmithKey
 		if key == "" {
@@ -100,15 +141,22 @@ func runEnrichIO(args []string, stdout, stderr io.Writer) int {
 		token, err := auth.GetGitHubToken(ctx, auth.TokenOptions{
 			LocksmithKey: key,
 			TokenStdin:   *tokenStdin,
+			Stdin:        stdin,
 		})
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error authenticating (pass --offline to inject --ai-bom without GitHub lookups): %v\n", err)
-			return 2
+			return emitFixForward(stderr, asJSON, *showWhy, "BOMHOUND_AUTH_REQUIRED",
+				fmt.Sprintf("Error authenticating (pass --offline to inject --ai-bom without GitHub lookups): %v", err),
+				"bomhound enrich --offline --input sbom.cdx.json", "", "", 2)
 		}
 
 		c, err := bomhound.GetDefaultCache()
 		if err != nil || c == nil {
 			c = cache.New()
+		}
+		if cfg.Cache.Dir != "" {
+			if err := c.SetDirStore(cfg.Cache.Dir); err != nil {
+				slog.Warn("Failed to initialize cache directory", "dir", cfg.Cache.Dir, "error", err)
+			}
 		}
 		if *cacheFlag != "" {
 			if err := c.Load(*cacheFlag); err != nil {
@@ -124,36 +172,95 @@ func runEnrichIO(args []string, stdout, stderr io.Writer) int {
 		finder := copyright.NewFinder(token)
 		res := enricher.ResolverFunc(resolver.ResolveRepoURL)
 		e := enricher.NewEnricher(finder, res, *concurrency, c, cfg)
-		stats, err := e.EnrichBOM(ctx, cdxBOM)
+		gotStats, err := e.EnrichBOM(ctx, cdxBOM)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error enriching SBOM: %v\n", err)
-			return 1
+			return emitFixForward(stderr, asJSON, *showWhy, "BOMHOUND_ENRICH_FAILED",
+				fmt.Sprintf("Error enriching SBOM: %v", err),
+				"bomhound doctor", "", "", 1)
 		}
-		slog.Info("Copyright enrichment complete", "found", stats.Found, "missing", stats.Missing)
+		if gotStats != nil {
+			stats = *gotStats
+		}
+		if !*quiet {
+			slog.Info("Copyright enrichment complete", "found", stats.Found, "missing", stats.Missing)
+		}
 	}
 
 	// Inject CycloneDX 1.6 AI-BOM components without mutating existing hashes or copyrights.
+	aiInjected := false
 	if aiCfg != nil {
 		if err := aibom.InjectAIBOM(cdxBOM, aiCfg); err != nil {
-			fmt.Fprintf(os.Stderr, "Error injecting AI-BOM metadata: %v\n", err)
-			return 1
+			return emitFixForward(stderr, asJSON, *showWhy, "BOMHOUND_AIBOM_INJECT_FAILED",
+				fmt.Sprintf("Error injecting AI-BOM metadata: %v", err),
+				"bomhound explain sbom --why", "", "", 1)
 		}
+		aiInjected = true
+	}
+
+	if *dryRun || *diffMode {
+		target := outFile
+		if target == "" {
+			target = "<stdout>"
+		}
+		if !*quiet {
+			_, _ = fmt.Fprintf(stderr, "[DRY-RUN] enrich %s -> %s (offline=%t, ai_bom=%t, components=%d)\n",
+				inFile, target, *offline, aiInjected, componentCount(cdxBOM))
+		}
+		if asJSON {
+			writeJSONStdout(stdout, map[string]any{
+				"status":           "ok",
+				"dry_run":          true,
+				"input":            inFile,
+				"output":           target,
+				"offline":          *offline,
+				"ai_bom_injected":  aiInjected,
+				"components_total": componentCount(cdxBOM),
+				"found":            stats.Found,
+				"missing":          stats.Missing,
+			})
+		}
+		return 0
 	}
 
 	if outFile == "" || outFile == "-" {
-		if err := parser.EncodeSBOM(cdxBOM, cdxFormat, os.Stdout); err != nil {
-			fmt.Fprintf(os.Stderr, "Error encoding enriched SBOM: %v\n", err)
-			return 1
+		if err := parser.EncodeSBOM(cdxBOM, cdxFormat, stdout); err != nil {
+			return emitFixForward(stderr, asJSON, *showWhy, "BOMHOUND_ENCODE_ERROR",
+				fmt.Sprintf("Error encoding enriched SBOM: %v", err),
+				"bomhound explain cyclonedx --why", "", "", 1)
 		}
 		return 0
 	}
 
 	if err := parser.SaveSBOM(cdxBOM, cdxFormat, outFile); err != nil {
-		fmt.Fprintf(os.Stderr, "Error saving enriched SBOM: %v\n", err)
-		return 1
+		return emitFixForward(stderr, asJSON, *showWhy, "BOMHOUND_SAVE_ERROR",
+			fmt.Sprintf("Error saving enriched SBOM: %v", err),
+			"bomhound doctor --fix", "", "", 1)
 	}
-	fmt.Fprintf(os.Stderr, "Enriched SBOM saved to %s\n", filepath.Clean(outFile))
+	cleanedOut := filepath.Clean(outFile)
+	if !*quiet {
+		_, _ = fmt.Fprintf(stderr, "Enriched SBOM saved to %s\n", cleanedOut)
+	}
+	if asJSON {
+		writeJSONStdout(stdout, map[string]any{
+			"status":           "ok",
+			"dry_run":          false,
+			"input":            inFile,
+			"output":           cleanedOut,
+			"offline":          *offline,
+			"ai_bom_injected":  aiInjected,
+			"components_total": componentCount(cdxBOM),
+			"found":            stats.Found,
+			"missing":          stats.Missing,
+		})
+	}
 	return 0
+}
+
+func componentCount(bom *cdx.BOM) int {
+	if bom == nil || bom.Components == nil {
+		return 0
+	}
+	return len(*bom.Components)
 }
 
 func printEnrichUsage(w io.Writer) {
@@ -163,17 +270,22 @@ Usage:
   bomhound enrich --input <sbom.cdx.json> [--ai-bom .ai-bom.yaml] --output <enriched.cdx.json>
 
 Flags:
-  --input            Path to input CycloneDX SBOM file (or '-' for stdin)
-  --output           Path to output enriched CycloneDX SBOM (default: stdout)
+  --input, -i        Path to input CycloneDX SBOM file (or '-' for stdin)
+  --output, -o       Path to output enriched CycloneDX SBOM (default: stdout)
   --in-place         Overwrite input SBOM in-place
   --ai-bom           Path to repo-local .ai-bom.yaml (confined via os.OpenRoot)
   --root             Workspace root directory for os.OpenRoot confinement (default: cwd)
   --offline          Skip remote copyright lookups and inject AI-BOM metadata offline
-  --concurrency      Number of concurrent copyright workers (default: 5)
+  --concurrency, -c  Number of concurrent copyright workers (default: 5)
   --config           Path to .bomhound.yaml configuration file
-  --cache            Path to cache JSON file
+  --cache            Path to legacy cache JSON file (default: ~/.cache/bomhound)
   --locksmith-key    Key name for GitHub token in Locksmith vault
-  --token-stdin      Read GitHub token from standard input`)
+  --token-stdin      Read GitHub token from standard input
+  --dry-run          Preview enrichment plan without writing files
+  --diff             Show target diff summary without mutating files
+  --non-interactive  Fail fast with exit 2 if stdin is a TTY with no file input
+  --json, -j         Emit structured JSON summary (with --output) and FixForwardError JSON on stderr
+  --quiet, -q        Suppress informational stderr output`)
 }
 
 func loadAIBOMConfined(rootDir, aiBomPath string) (*aibom.AIBOMConfig, error) {
@@ -200,9 +312,12 @@ func loadAIBOMConfined(rootDir, aiBomPath string) (*aibom.AIBOMConfig, error) {
 	return aibom.LoadAIBOMConfig(cwd, aiBomPath)
 }
 
-func parseEnrichInput(inFile string) (*cdx.BOM, cdx.BOMFileFormat, error) {
+func parseEnrichInput(inFile string, stdin io.Reader) (*cdx.BOM, cdx.BOMFileFormat, error) {
 	if inFile == "-" {
-		return parser.ParseSBOMReader(os.Stdin)
+		if stdin == nil {
+			stdin = os.Stdin
+		}
+		return parser.ParseSBOMReader(stdin)
 	}
 	return parser.ParseSBOM(inFile)
 }

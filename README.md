@@ -28,12 +28,16 @@ A high-performance CLI tool and Go library for enriching Software Bill of Materi
 ## Installation
 
 ### Prerequisites
-- Go 1.27.4 or later
+
+#### Homebrew Users (macOS & Linux — Zero Go Toolchain Required)
 - GitHub Personal Access Token (PAT) managed securely:
-  - Configured via [Locksmith](https://github.com/bonjoski/locksmith) biometric vault (configured in `.bomhound.yaml` or `--locksmith-key`)
+  - Configured via [Locksmith](https://github.com/bonjoski/locksmith) biometric vault (configured in `~/.config/bomhound/config.yaml` or `--locksmith-key`)
   - Piped via standard input (`--token-stdin`)
   - Retrieved automatically from `gh auth token` fallback
   *(Note: Environment variables such as `GITHUB_TOKEN` are intentionally **not** read to eliminate credential exposure in `/proc` tables, subshells, and CI environment dumps).*
+
+#### Building from Source / `go install`
+- Go 1.27.4 or later
 
 ### Homebrew (macOS & Linux)
 ```bash
@@ -57,14 +61,21 @@ make build
 
 ## Quick Start & Usage
 
-### 1. In-place Mutation
-Enrich an existing SBOM in place:
+### 0. Pre-Flight Readiness Check
+Verify Locksmith/CLI auth readiness, CNSA 2.0 posture, and initialize the XDG cache (`~/.cache/bomhound/`):
 ```bash
-bomhound -i testdata/sample-sbom.cdx.json
+bomhound doctor --fix
+```
+
+### 1. Enrich an SBOM (Offline AI-BOM or In-Place)
+Inject CycloneDX 1.6 AI-BOM metadata offline or enrich an existing SBOM in place:
+```bash
+bomhound enrich --offline --input testdata/sample-sbom.cdx.json --ai-bom .ai-bom.yaml --output enriched.cdx.json
+bomhound --in-place testdata/sample-sbom.cdx.json
 ```
 
 ### 2. UNIX Pipe Workflow
-Stream an SBOM through `stdin` and write enriched output to `stdout`:
+Stream an SBOM through `stdin` and write enriched output to `stdout` (`--json` parse errors go strictly to `stderr`):
 ```bash
 cat testdata/sample-sbom.cdx.json | bomhound - > enriched-sbom.cdx.json
 ```
@@ -78,7 +89,7 @@ bomhound --config .bomhound.yaml testdata/sample-sbom.cdx.json
 ### 4. Direct Token via Stdin
 In automated CI/CD runners where Locksmith is not available:
 ```bash
-echo "$SECRET_TOKEN" | bomhound --token-stdin testdata/sample-sbom.cdx.json
+printf '%s' "$SECRET_TOKEN" | bomhound --token-stdin testdata/sample-sbom.cdx.json
 ```
 
 ---
@@ -89,7 +100,7 @@ Every primary developer use case is backed by dedicated, copy-pasteable recipes 
 
 | Use Case | Scenario & Quick Recipe | Full Guide |
 | :--- | :--- | :--- |
-| **CycloneDX Legal License Enrichment** | Enrich bare SBOMs with complete license texts and author copyrights:<br/>`bomhound --input bom.json --output enriched-bom.json` | [Guide](docs/use-cases/01-sbom-license-enrichment.md) |
+| **CycloneDX Legal License Enrichment** | Enrich bare SBOMs with complete license texts and author copyrights:<br/>`bomhound enrich --input bom.json --output enriched-bom.json` | [Guide](docs/use-cases/01-sbom-license-enrichment.md) |
 | **Vanity Import URL Resolution** | Map vanity paths (`go.uber.org/zap`) to upstream Git repositories:<br/>`bomhound --config .bomhound.yaml bom.json` | [Guide](docs/use-cases/02-vanity-url-resolution.md) |
 | **GitHub Actions In-Place Release Pipeline** | Enrich SBOMs in-place within CI release workflows:<br/>`bomhound --in-place bom.json` | [Guide](docs/use-cases/03-github-actions-release-pipeline.md) |
 | **Progressive Legal Attribution Disclosure (`--why`)** | Explain Apache-2.0 §4c, 17 U.S.C. §1202, and CycloneDX `Evidence.Copyright` requirements:<br/>`bomhound explain attribution --why` | [Recipe](#progressive-disclosure---why--calm-summaries) |
@@ -113,51 +124,56 @@ Available `bomhound explain` topics: `attribution`, `cyclonedx`, `apache-4c`, `d
 
 ---
 
-### 5. Batch Directory Processing
-Process all SBOMs in a directory concurrently:
+### 5. Batch Directory Processing & Cache Maintenance
+Process all SBOMs in a directory concurrently, using the per-key content-addressed cache under `~/.cache/bomhound/entries/`:
 ```bash
-bomhound --concurrency 20 --output-dir ./enriched ./testdata/
+bomhound --concurrency 10 --output-dir ./enriched ./testdata/
+bomhound cache inspect --json
+bomhound cache vacuum
 ```
 
 ---
 
 ## Command-Line Options
 
-```
+```text
 Usage:
-  bomhound [flags] <file|dir|->
+  bomhound [flags] <sbom-file-or-dir>
+  bomhound <enrich|vex|bundle|doctor|cache|explain|policy|completion|version> [flags]
 
-Flags:
+Root Flags:
   -c, --concurrency int          Number of concurrent workers (default 5)
   -o, --output-dir string        Directory to save enriched SBOMs (default "output")
   -i, --in-place                 Overwrite input SBOM files in-place
       --config string            Path to custom .bomhound.yaml configuration file
+      --cache string             Path to legacy monolithic cache JSON file (default: ~/.cache/bomhound)
       --locksmith-key string     Key name for GitHub token in Locksmith vault (overrides config)
       --token-stdin              Read GitHub token from standard input
+      --dry-run                  Preview enrichment plan without modifying files
+      --diff                     Print target diff summary to stderr without mutating inputs
+      --non-interactive          Fail fast with exit 2 if no file input is given on a TTY
+  -j, --json                     Emit structured JSON reports / FixForwardError envelopes
+  -q, --quiet                    Suppress informational stderr output
   -v, --version                  Print version information and exit
+
+Exit Codes:
+  0  ok | 1  runtime/I/O error | 2  usage/flag error | 5  compliance gate error | 10  verification/policy denial
 ```
 
 ---
 
 ## Configuration (`.bomhound.yaml`)
 
-`bomhound` looks for a `.bomhound.yaml` file in the current working directory, its parent directories, or in `~/.config/bomhound/config.yaml`.
+`bomhound` loads explicit `--config <path>` or trusted `~/.config/bomhound/config.{yaml,yml}` (untrusted CWD configs are never auto-loaded when `--config` is omitted).
 
-> [!TIP]
-> Copy the provided template to get started:
-> ```bash
-> cp .bomhound.example.yaml .bomhound.yaml
-> ```
-> `.bomhound.yaml` and `*.local.yaml` are ignored by git so your private vault key configurations remain local to your workstation.
+Minimal `.bomhound.yaml`:
 
 ```yaml
 version: "1"
 
-# Authentication settings (hardware-bound Locksmith vault)
 auth:
-  locksmith_key: "GH-Read" # Name of your secret in Locksmith ('locksmith add <key>')
+  locksmith_key: "GH-Read" # Secret name in Locksmith ('locksmith add GH-Read')
 
-# Exclusion rules for internal/private components or non-library artifacts
 exclude:
   purls:
     - "pkg:rpm/*"
@@ -165,16 +181,13 @@ exclude:
   names:
     - "@mycompany/*"
 
-# Custom vanity URL mappings (prefix -> target github repo)
 vanity_urls:
   "software.sslmate.com/src/go-pkcs12": "SSLMate/go-pkcs12"
 
-# Cache configuration
 cache:
-  dir: ".bomhound-cache"
+  dir: "~/.cache/bomhound"
   ttl_days: 30
 
-# Compliance threshold enforcement (exits with code 5 if threshold is breached)
 compliance:
   min_coverage_percent: 85.0
   fail_on_missing: false

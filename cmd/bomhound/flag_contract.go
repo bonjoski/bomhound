@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -59,8 +60,12 @@ func parseFlagSetSafe(
 	return true, 2
 }
 
+func isBomhoundHelpArg(arg string) bool {
+	return arg == "help" || arg == "-h" || arg == "-help" || arg == "--help"
+}
+
 // wantsBomhoundJSON inspects args prior to flag.Parse() using BOMHOUND_OUTPUT=json as
-// default and last-wins strconv.ParseBool on --json / -json flags (stopping at --).
+// default and last-wins strconv.ParseBool on --json / -json / -j flags (stopping at --).
 func wantsBomhoundJSON(args []string, getenv func(string) string) bool {
 	res := false
 	if getenv != nil {
@@ -70,7 +75,7 @@ func wantsBomhoundJSON(args []string, getenv func(string) string) bool {
 		if a == "--" {
 			break
 		}
-		if a == "--json" || a == "-json" {
+		if a == "--json" || a == "-json" || a == "-j" {
 			res = true
 			continue
 		}
@@ -173,4 +178,37 @@ func levenshteinDistance(a, b string) int {
 		prev, curr = curr, prev
 	}
 	return prev[len(rb)]
+}
+
+func emitFixForward(stderr io.Writer, asJSON, showWhy bool, code, summary, remediation, whyOneLiner, deepWhy string, exitCode int) int {
+	ffe := &ux.FixForwardError{
+		Tool:           "bomhound",
+		Code:           code,
+		Summary:        summary,
+		RemediationCmd: remediation,
+		WhyOneLiner:    whyOneLiner,
+		DeepWhy:        deepWhy,
+		ExitCode:       exitCode,
+	}
+	_ = ffe.Render(stderr, asJSON, showWhy)
+	return exitCode
+}
+
+func writeJSONStdout(stdout io.Writer, v any) {
+	enc := json.NewEncoder(stdout)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(v)
+}
+
+func flagWasExplicit(fs *flag.FlagSet, names ...string) bool {
+	found := false
+	fs.Visit(func(f *flag.Flag) {
+		for _, n := range names {
+			if f.Name == n {
+				found = true
+				return
+			}
+		}
+	})
+	return found
 }

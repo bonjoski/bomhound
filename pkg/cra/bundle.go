@@ -112,11 +112,14 @@ type CRAManifest struct {
 
 // VerifyOptions customizes offline CRA bundle verification.
 type VerifyOptions struct {
-	VEXPublicKey       pqc.VerifyingKey
-	SLSAPublicKey      pqc.VerifyingKey
-	ExpectedBinaryPath string
-	AllowUnsignedLocal bool
-	CNSA2Strict        bool
+	VEXPublicKey             pqc.VerifyingKey
+	SLSAPublicKey            pqc.VerifyingKey
+	ExpectedBinaryPath       string
+	AllowUnsignedLocal       bool
+	CNSA2Strict              bool
+	EnforceExplicitV1OptIn   bool
+	AllowLegacyCRAManifestV1 bool
+	RequireMLDSA87           bool
 }
 
 // VerifyResult reports verified CRA bundle metadata on successful verification.
@@ -314,6 +317,10 @@ func VerifyCRABundleWithOptions(bundlePath string, opts VerifyOptions) (*VerifyR
 	}
 
 	strict := opts.CNSA2Strict || pqc.IsCNSA2Strict()
+	requireMLDSA87 := strict || opts.RequireMLDSA87
+	if requireMLDSA87 && ((!opts.VEXPublicKey.IsZero() && opts.VEXPublicKey.Algorithm() == pqc.AlgEd25519) || (!opts.SLSAPublicKey.IsZero() && opts.SLSAPublicKey.Algorithm() == pqc.AlgEd25519)) {
+		return nil, fmt.Errorf("%w: %w", ErrSignatureInvalid, ErrLegacyRejectedStrict)
+	}
 
 	cleaned := filepath.Clean(bundlePath)
 	fi, err := os.Lstat(cleaned)
@@ -426,7 +433,7 @@ func VerifyCRABundleWithOptions(bundlePath string, opts VerifyOptions) (*VerifyR
 	case SchemaVersion:
 		isLegacyV1 = false
 	case LegacySchemaVersionV1:
-		if strict {
+		if strict || (opts.EnforceExplicitV1OptIn && !opts.AllowLegacyCRAManifestV1) {
 			return nil, fmt.Errorf("%w: legacy %s manifest rejected in CNSA 2.0 strict mode (rebuild with %s)", ErrLegacyRejectedStrict, LegacySchemaVersionV1, SchemaVersion)
 		}
 		isLegacyV1 = true
@@ -519,8 +526,14 @@ func VerifyCRABundleWithOptions(bundlePath string, opts VerifyOptions) (*VerifyR
 		return nil, err
 	}
 
+	// For non-legacy v2 bundles, enforce strict dual-digest/signature verification even if --allow-cra-v1 was passed.
+	artifactStrict := strict
+	if opts.EnforceExplicitV1OptIn && !isLegacyV1 && requireMLDSA87 {
+		artifactStrict = true
+	}
+
 	// Verify VEX DSSE + multi-digest AND consistency.
-	vexPayload, err := verifyVEXArtifact(files[EntryVEX], opts.VEXPublicKey, subjectDigests, opts.AllowUnsignedLocal, strict)
+	vexPayload, err := verifyVEXArtifact(files[EntryVEX], opts.VEXPublicKey, subjectDigests, opts.AllowUnsignedLocal, artifactStrict)
 	if err != nil {
 		return nil, err
 	}
@@ -530,7 +543,7 @@ func VerifyCRABundleWithOptions(bundlePath string, opts VerifyOptions) (*VerifyR
 	if slsaPub.IsZero() {
 		slsaPub = opts.VEXPublicKey
 	}
-	slsaPayload, err := verifySLSAArtifact(files[EntryProvenance], slsaPub, subjectDigests, opts.AllowUnsignedLocal, strict)
+	slsaPayload, err := verifySLSAArtifact(files[EntryProvenance], slsaPub, subjectDigests, opts.AllowUnsignedLocal, artifactStrict)
 	if err != nil {
 		return nil, err
 	}

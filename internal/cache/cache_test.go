@@ -1,9 +1,12 @@
 package cache
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestNewCache(t *testing.T) {
@@ -159,4 +162,110 @@ func TestCacheConcurrency(t *testing.T) {
 	for i := 0; i < 10; i++ {
 		<-done
 	}
+}
+
+func TestCache_N8ParallelDirStoreStress(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "xdg-cache")
+
+	const workers = 8
+	const perWorker = 15
+	var wg sync.WaitGroup
+	errs := make(chan error, workers*perWorker)
+
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			c := New()
+			if err := c.SetDirStore(dir); err != nil {
+				errs <- err
+				return
+			}
+			for i := 0; i < perWorker; i++ {
+				purl := fmt.Sprintf("pkg:golang/example.org/w%d/mod%d@v1.0.%d", id, i, id)
+				resolved := fmt.Sprintf("https://github.com/example/w%d-mod%d", id, i)
+				cpy := fmt.Sprintf("Copyright 2026 Worker %d Author %d", id, i)
+				lic := "Apache-2.0"
+
+				c.SetResolvedPURL(purl, resolved)
+				c.SetCopyright(purl, cpy)
+				c.SetLicense(purl, lic)
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("parallel DirStore write failed: %v", err)
+	}
+
+	// Verify fresh Cache instance reads all N=8 worker entries intact (no clobbered fields).
+	reader := New()
+	if err := reader.SetDirStore(dir); err != nil {
+		t.Fatalf("reader SetDirStore: %v", err)
+	}
+	for w := 0; w < workers; w++ {
+		for i := 0; i < perWorker; i++ {
+			purl := fmt.Sprintf("pkg:golang/example.org/w%d/mod%d@v1.0.%d", w, i, w)
+			wantRes := fmt.Sprintf("https://github.com/example/w%d-mod%d", w, i)
+			wantCpy := fmt.Sprintf("Copyright 2026 Worker %d Author %d", w, i)
+			if got, ok := reader.GetResolvedPURL(purl); !ok || got != wantRes {
+				t.Fatalf("GetResolvedPURL(%s) = %q, %v; want %q", purl, got, ok, wantRes)
+			}
+			if got, ok := reader.GetCopyright(purl); !ok || got != wantCpy {
+				t.Fatalf("GetCopyright(%s) = %q, %v; want %q", purl, got, ok, wantCpy)
+			}
+			if got, ok := reader.GetLicense(purl); !ok || got != "Apache-2.0" {
+				t.Fatalf("GetLicense(%s) = %q, %v; want Apache-2.0", purl, got, ok)
+			}
+		}
+	}
+
+	// Inspect / Vacuum / Clean checks.
+	if err := os.WriteFile(filepath.Join(dir, "entries", ".entry-tmp-stale"), []byte("stale"), 0600); err != nil {
+		t.Fatalf("write stale temp file: %v", err)
+	}
+	stats, err := InspectDir(dir)
+	if err != nil {
+		t.Fatalf("InspectDir: %v", err)
+	}
+	if !stats.Exists || stats.EntryCount != workers*perWorker || stats.StaleTempFiles != 1 {
+		t.Fatalf("unexpected InspectDir stats: %+v", stats)
+	}
+
+	removed, err := VacuumDir(dir, 0)
+	if err != nil {
+		t.Fatalf("VacuumDir: %v", err)
+	}
+	if removed != 1 {
+		t.Fatalf("expected VacuumDir to remove 1 stale temp file, removed %d", removed)
+	}
+
+	cleaned, err := CleanDir(dir)
+	if err != nil {
+		t.Fatalf("CleanDir: %v", err)
+	}
+	if cleaned != workers*perWorker {
+		t.Fatalf("expected CleanDir to remove %d entries, removed %d", workers*perWorker, cleaned)
+	}
+}
+
+func TestCacheDirStore_RefusesSymlink(t *testing.T) {
+	tmp := t.TempDir()
+	realDir := filepath.Join(tmp, "real")
+	if err := os.MkdirAll(realDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	linkDir := filepath.Join(tmp, "link")
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+	c := New()
+	if err := c.SetDirStore(linkDir); err == nil {
+		t.Fatal("expected SetDirStore to refuse symlinked directory")
+	}
+	if _, err := InspectDir(linkDir); err == nil {
+		t.Fatal("expected InspectDir to refuse symlinked directory")
+	}
+	_ = time.Second
 }
