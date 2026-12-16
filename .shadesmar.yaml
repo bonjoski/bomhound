@@ -1,0 +1,11 @@
+controls:
+  - match: writeFileAtomicNoSymlink
+    badge: fs_confinement
+  - match: loadAIBOMConfined
+    badge: fs_confinement
+  - match: cache.openEntriesRoot
+    badge: fs_confinement
+  - match: epvp.decodePolicyObject
+    badge: input_validation
+  - match: epvp.checkUnknownAndRequired
+    badge: input_validation
