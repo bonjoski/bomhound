@@ -1,3 +1,5 @@
+//go:debug tlskex=no256ecc
+
 package main
 
 import (
