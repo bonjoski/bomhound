@@ -7,7 +7,7 @@ require (
 	github.com/google/go-github/v66 v66.0.0
 	github.com/package-url/packageurl-go v0.1.7
 	golang.org/x/mod v0.42.0
-	golang.org/x/sys v0.50.0
+	golang.org/x/sys v0.51.0
 	golang.org/x/term v0.48.0
 	gopkg.in/yaml.v3 v3.0.1
 )
