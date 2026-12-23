@@ -15,9 +15,9 @@ jobs:
       contents: write
       id-token: write
       attestations: write
-    uses: bonjoski/.github/.github/workflows/paved-road-release.yml@0c0ebc6f81e426a49840123ed2b18409f85ca020
+    uses: bonjoski/.github/.github/workflows/paved-road-release.yml@242ec0c0699762614460e52b87c035f0d9050600
     with:
-      kit_ref: "0c0ebc6f81e426a49840123ed2b18409f85ca020"
+      kit_ref: "242ec0c0699762614460e52b87c035f0d9050600"
       build_command: "CGO_ENABLED=0 go build -trimpath -ldflags=\"-s -w\" -o dist/bomhound-linux-amd64 ./cmd/bomhound"
       artifact_path: "dist/bomhound-linux-amd64"
       provenance_path: "dist/bomhound-linux-amd64.intoto.jsonl"
