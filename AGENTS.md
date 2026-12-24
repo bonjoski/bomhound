@@ -34,7 +34,7 @@ When working in `bomhound`, you act as the **Lead Open Source Licensing & SBOM P
 
 ```
 bomhound/
-├── cmd/bomhound/              # CLI (enrich, vex, bundle, doctor, cache, explain, policy, completion, version)
+├── cmd/bomhound/              # CLI (generate, enrich, vex, bundle, doctor, cache, explain, policy, completion, version)
 ├── pkg/
 │   ├── bomhound/              # Public Go library API for offline CycloneDX SBOM license lookup
 │   ├── aibom/                 # CycloneDX 1.6 AI-BOM injection (.ai-bom.yaml via os.OpenRoot)
@@ -58,7 +58,7 @@ bomhound/
 
 ## 4. Inter-Repo IPC Contracts & Wire Protocols
 
-- **CLI Interface:** `bomhound enrich --input sbom.cdx.json --output enriched.cdx.json`, `bomhound vex`, `bomhound bundle`, `bomhound doctor`, `bomhound cache`, `bomhound policy`, `bomhound explain`, `bomhound completion`.
+- **CLI Interface:** `bomhound generate --offline --output enriched.cdx.json .`, `bomhound enrich --input sbom.cdx.json --output enriched.cdx.json`, `bomhound vex`, `bomhound bundle`, `bomhound doctor`, `bomhound cache`, `bomhound policy`, `bomhound explain`, `bomhound completion`.
 - **Canonical Exit Codes:** `0` ok | `1` runtime/I/O error | `2` usage/flag error | `5` compliance gate failure | `10` signature, digest, or CNSA 2.0 policy denial.
 - **Policy Manifest:** `policy.manifest.json` (PPMS v1) validated via `bomhound policy validate --stdin` (zero secret leakage in argv/env).
 

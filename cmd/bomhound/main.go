@@ -41,6 +41,7 @@ Usage:
   bomhound <command> [flags]
 
 Everyday Attribution:
+  generate [flags]     Generate a CycloneDX SBOM via syft and enrich it in one command
   enrich [flags]       Enrich CycloneDX SBOMs with legal attribution and optional CycloneDX 1.6 AI-BOM metadata
   cache <subcmd>       Inspect, vacuum, or clean the per-key content-addressed XDG cache (~/.cache/bomhound)
 
@@ -75,6 +76,8 @@ Flags:`)
 func runCLI(cliArgs []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(cliArgs) > 0 {
 		switch cliArgs[0] {
+		case "generate":
+			return runGenerateIO(cliArgs[1:], stdin, stdout, stderr)
 		case "enrich":
 			return runEnrichIO(cliArgs[1:], stdin, stdout, stderr)
 		case "vex":

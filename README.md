@@ -67,9 +67,10 @@ Verify Locksmith/CLI auth readiness, CNSA 2.0 posture, and initialize the XDG ca
 bomhound doctor --fix
 ```
 
-### 1. Enrich an SBOM (Offline AI-BOM or In-Place)
-Inject CycloneDX 1.6 AI-BOM metadata offline or enrich an existing SBOM in place:
+### 1. Generate & Enrich in One Command (Optional `syft`) or Enrich an Existing SBOM
+If `syft` is installed on `PATH`, generate a base CycloneDX JSON SBOM and enrich it directly in one step (isolates CWD `.syft.yaml` via an empty temp config; `--offline` enforces local-only targets, strips proxy env vars, and skips copyright lookups). When you already have an SBOM, `bomhound enrich` runs standalone with zero external binaries:
 ```bash
+bomhound generate --offline --ai-bom .ai-bom.yaml --output enriched.cdx.json .
 bomhound enrich --offline --input testdata/sample-sbom.cdx.json --ai-bom .ai-bom.yaml --output enriched.cdx.json
 bomhound --in-place testdata/sample-sbom.cdx.json
 ```
@@ -139,7 +140,7 @@ bomhound cache vacuum
 ```text
 Usage:
   bomhound [flags] <sbom-file-or-dir>
-  bomhound <enrich|vex|bundle|doctor|cache|explain|policy|completion|version> [flags]
+  bomhound <generate|enrich|vex|bundle|doctor|cache|explain|policy|completion|version> [flags]
 
 Root Flags:
   -c, --concurrency int          Number of concurrent workers (default 5)

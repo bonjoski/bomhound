@@ -80,7 +80,7 @@ const bomhoundBashCompletion = `_bomhound_completions() {
   COMPREPLY=()
   cur="${COMP_WORDS[COMP_CWORD]}"
   prev="${COMP_WORDS[COMP_CWORD-1]}"
-  cmds="enrich vex bundle doctor cache explain policy completion version help"
+  cmds="generate enrich vex bundle doctor cache explain policy completion version help"
   if [[ ${COMP_CWORD} -eq 1 ]]; then
     COMPREPLY=( $(compgen -W "${cmds}" -- "${cur}") )
     return 0
@@ -107,6 +107,7 @@ const bomhoundZshCompletion = `#compdef bomhound
 _bomhound() {
   local -a commands
   commands=(
+    'generate:Generate CycloneDX SBOM via syft and enrich with bomhound'
     'enrich:Enrich CycloneDX SBOMs with copyrights and AI-BOM metadata'
     'vex:Generate, sign, and verify OpenVEX ML-DSA-87 DSSE attestations'
     'bundle:Assemble and verify offline EU CRA evidence bundles'
@@ -122,7 +123,7 @@ _bomhound() {
 _bomhound "$@"
 `
 
-const bomhoundFishCompletion = `complete -c bomhound -f -n '__fish_use_subcommand' -a 'enrich vex bundle doctor cache explain policy completion version help'
+const bomhoundFishCompletion = `complete -c bomhound -f -n '__fish_use_subcommand' -a 'generate enrich vex bundle doctor cache explain policy completion version help'
 complete -c bomhound -f -n '__fish_seen_subcommand_from cache' -a 'inspect vacuum clean'
 complete -c bomhound -f -n '__fish_seen_subcommand_from explain' -a 'attribution cyclonedx apache-4c dmca-1202 sbom'
 complete -c bomhound -f -n '__fish_seen_subcommand_from policy' -a 'manifest validate'
