@@ -17,6 +17,7 @@ func TestBomhoundDocsParityAndZeroPrivateRefs(t *testing.T) {
 	helpText := helpBuf.String()
 
 	requiredLiveCommands := []string{
+		"generate",
 		"enrich",
 		"vex",
 		"bundle",

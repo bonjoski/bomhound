@@ -10,6 +10,7 @@
 - **CNSA 2.0 OpenVEX & EU CRA Bundles:** Default-strict ML-DSA-87 + dual `SHA-512`/`SHA-256` verification (opt-out flags `--allow-legacy-ed25519` / `--allow-cra-v1` / `--skip-binary-check` emit `WARN:` on stderr; blocked if `BOMHOUND_CNSA2_STRICT=1` or `--cnsa2-strict`).
 
 ## Live CLI Subcommands
+- `bomhound generate [--target <path>] [--syft-bin <path>] [--ai-bom .ai-bom.yaml] [--offline] [--timeout 5m] [--output <enriched.json>] [target]`: Optional `syft` pipeline wrapper that generates a base CycloneDX JSON SBOM and enriches it in one step (zero shell execution, allowlisted child env, bounded stdout/stderr).
 - `bomhound enrich --input <sbom.json> [--ai-bom .ai-bom.yaml] [--offline] --output <enriched.json>`: Enriches CycloneDX SBOMs and injects AI-BOM metadata.
 - `bomhound vex --binary <bin> --sign (--key <priv.pem> | --ephemeral-key) --output <vex.dsse.json>`: Signs OpenVEX v0.2.0 in an ML-DSA-87 DSSE envelope; `--verify` verifies against `--binary` and `--pubkey`.
 - `bomhound vex kernel --kconfig <path> [--elf <vmlinux>] [--kallsyms <path>]`: Generates kernel reachability OpenVEX documents.

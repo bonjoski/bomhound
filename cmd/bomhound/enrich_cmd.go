@@ -27,6 +27,23 @@ func runEnrich(args []string) int {
 	return runEnrichIO(args, os.Stdin, os.Stdout, os.Stderr)
 }
 
+type enrichExecOptions struct {
+	inputLabel   string
+	outFile      string
+	aiCfg        *aibom.AIBOMConfig
+	offline      bool
+	concurrency  int
+	configPath   string
+	cacheFlag    string
+	locksmithKey string
+	tokenStdin   bool
+	dryRun       bool
+	diffMode     bool
+	quiet        bool
+	asJSON       bool
+	showWhy      bool
+}
+
 func runEnrichIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 1 && isBomhoundHelpArg(args[0]) {
 		printEnrichUsage(stdout)
@@ -124,27 +141,54 @@ func runEnrichIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			"bomhound explain cyclonedx --why", "", "", 1)
 	}
 
+	return enrichParsedBOM(enrichExecOptions{
+		inputLabel:   inFile,
+		outFile:      outFile,
+		aiCfg:        aiCfg,
+		offline:      *offline,
+		concurrency:  *concurrency,
+		configPath:   *configPath,
+		cacheFlag:    *cacheFlag,
+		locksmithKey: *locksmithKey,
+		tokenStdin:   *tokenStdin,
+		dryRun:       *dryRun,
+		diffMode:     *diffMode,
+		quiet:        *quiet,
+		asJSON:       asJSON,
+		showWhy:      *showWhy,
+	}, cdxBOM, cdxFormat, stdin, stdout, stderr)
+}
+
+func enrichParsedBOM(
+	opts enrichExecOptions,
+	cdxBOM *cdx.BOM,
+	cdxFormat cdx.BOMFileFormat,
+	stdin io.Reader,
+	stdout, stderr io.Writer,
+) int {
 	var stats enricher.Stats
+	var cfg *config.Config
 	// Online copyright enrichment unless --offline is specified.
-	if !*offline {
-		cfg, err := config.LoadConfig(*configPath)
+	if !opts.offline {
+		var err error
+		cfg, err = config.LoadConfig(opts.configPath)
 		if err != nil {
-			return emitFixForward(stderr, asJSON, *showWhy, "BOMHOUND_CONFIG_ERROR",
+			return emitFixForward(stderr, opts.asJSON, opts.showWhy, "BOMHOUND_CONFIG_ERROR",
 				fmt.Sprintf("Error loading config: %v", err),
 				"bomhound explain sbom --why", "", "", 1)
 		}
-		key := *locksmithKey
+		key := opts.locksmithKey
 		if key == "" {
 			key = cfg.Auth.LocksmithKey
 		}
 		ctx := context.Background()
 		token, err := auth.GetGitHubToken(ctx, auth.TokenOptions{
 			LocksmithKey: key,
-			TokenStdin:   *tokenStdin,
+			TokenStdin:   opts.tokenStdin,
 			Stdin:        stdin,
 		})
 		if err != nil {
-			return emitFixForward(stderr, asJSON, *showWhy, "BOMHOUND_AUTH_REQUIRED",
+			return emitFixForward(stderr, opts.asJSON, opts.showWhy, "BOMHOUND_AUTH_REQUIRED",
 				fmt.Sprintf("Error authenticating (pass --offline to inject --ai-bom without GitHub lookups): %v", err),
 				"bomhound enrich --offline --input sbom.cdx.json", "", "", 2)
 		}
@@ -158,12 +202,12 @@ func runEnrichIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 				slog.Warn("Failed to initialize cache directory", "dir", cfg.Cache.Dir, "error", err)
 			}
 		}
-		if *cacheFlag != "" {
-			if err := c.Load(*cacheFlag); err != nil {
+		if opts.cacheFlag != "" {
+			if err := c.Load(opts.cacheFlag); err != nil {
 				slog.Warn("Failed to load local cache", "error", err)
 			}
 			defer func() {
-				if err := c.Save(*cacheFlag); err != nil {
+				if err := c.Save(opts.cacheFlag); err != nil {
 					slog.Error("Failed to save cache", "error", err)
 				}
 			}()
@@ -171,48 +215,48 @@ func runEnrichIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 		finder := copyright.NewFinder(token)
 		res := enricher.ResolverFunc(resolver.ResolveRepoURL)
-		e := enricher.NewEnricher(finder, res, *concurrency, c, cfg)
+		e := enricher.NewEnricher(finder, res, opts.concurrency, c, cfg)
 		gotStats, err := e.EnrichBOM(ctx, cdxBOM)
 		if err != nil {
-			return emitFixForward(stderr, asJSON, *showWhy, "BOMHOUND_ENRICH_FAILED",
+			return emitFixForward(stderr, opts.asJSON, opts.showWhy, "BOMHOUND_ENRICH_FAILED",
 				fmt.Sprintf("Error enriching SBOM: %v", err),
 				"bomhound doctor", "", "", 1)
 		}
 		if gotStats != nil {
 			stats = *gotStats
 		}
-		if !*quiet {
+		if !opts.quiet {
 			slog.Info("Copyright enrichment complete", "found", stats.Found, "missing", stats.Missing)
 		}
 	}
 
 	// Inject CycloneDX 1.6 AI-BOM components without mutating existing hashes or copyrights.
 	aiInjected := false
-	if aiCfg != nil {
-		if err := aibom.InjectAIBOM(cdxBOM, aiCfg); err != nil {
-			return emitFixForward(stderr, asJSON, *showWhy, "BOMHOUND_AIBOM_INJECT_FAILED",
+	if opts.aiCfg != nil {
+		if err := aibom.InjectAIBOM(cdxBOM, opts.aiCfg); err != nil {
+			return emitFixForward(stderr, opts.asJSON, opts.showWhy, "BOMHOUND_AIBOM_INJECT_FAILED",
 				fmt.Sprintf("Error injecting AI-BOM metadata: %v", err),
 				"bomhound explain sbom --why", "", "", 1)
 		}
 		aiInjected = true
 	}
 
-	if *dryRun || *diffMode {
-		target := outFile
+	if opts.dryRun || opts.diffMode {
+		target := opts.outFile
 		if target == "" {
 			target = "<stdout>"
 		}
-		if !*quiet {
+		if !opts.quiet {
 			_, _ = fmt.Fprintf(stderr, "[DRY-RUN] enrich %s -> %s (offline=%t, ai_bom=%t, components=%d)\n",
-				inFile, target, *offline, aiInjected, componentCount(cdxBOM))
+				opts.inputLabel, target, opts.offline, aiInjected, componentCount(cdxBOM))
 		}
-		if asJSON {
+		if opts.asJSON {
 			writeJSONStdout(stdout, map[string]any{
 				"status":           "ok",
 				"dry_run":          true,
-				"input":            inFile,
+				"input":            opts.inputLabel,
 				"output":           target,
-				"offline":          *offline,
+				"offline":          opts.offline,
 				"ai_bom_injected":  aiInjected,
 				"components_total": componentCount(cdxBOM),
 				"found":            stats.Found,
@@ -222,36 +266,69 @@ func runEnrichIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	if outFile == "" || outFile == "-" {
+	if opts.outFile == "" || opts.outFile == "-" {
 		if err := parser.EncodeSBOM(cdxBOM, cdxFormat, stdout); err != nil {
-			return emitFixForward(stderr, asJSON, *showWhy, "BOMHOUND_ENCODE_ERROR",
+			return emitFixForward(stderr, opts.asJSON, opts.showWhy, "BOMHOUND_ENCODE_ERROR",
 				fmt.Sprintf("Error encoding enriched SBOM: %v", err),
 				"bomhound explain cyclonedx --why", "", "", 1)
 		}
-		return 0
+		return checkEnrichCompliance(cfg, stats, opts.asJSON, opts.showWhy, stderr)
 	}
 
-	if err := parser.SaveSBOM(cdxBOM, cdxFormat, outFile); err != nil {
-		return emitFixForward(stderr, asJSON, *showWhy, "BOMHOUND_SAVE_ERROR",
+	if err := parser.SaveSBOM(cdxBOM, cdxFormat, opts.outFile); err != nil {
+		return emitFixForward(stderr, opts.asJSON, opts.showWhy, "BOMHOUND_SAVE_ERROR",
 			fmt.Sprintf("Error saving enriched SBOM: %v", err),
 			"bomhound doctor --fix", "", "", 1)
 	}
-	cleanedOut := filepath.Clean(outFile)
-	if !*quiet {
+	cleanedOut := filepath.Clean(opts.outFile)
+	if !opts.quiet {
 		_, _ = fmt.Fprintf(stderr, "Enriched SBOM saved to %s\n", cleanedOut)
 	}
-	if asJSON {
+	if code := checkEnrichCompliance(cfg, stats, opts.asJSON, opts.showWhy, stderr); code != 0 {
+		return code
+	}
+	if opts.asJSON {
 		writeJSONStdout(stdout, map[string]any{
 			"status":           "ok",
 			"dry_run":          false,
-			"input":            inFile,
+			"input":            opts.inputLabel,
 			"output":           cleanedOut,
-			"offline":          *offline,
+			"offline":          opts.offline,
 			"ai_bom_injected":  aiInjected,
 			"components_total": componentCount(cdxBOM),
 			"found":            stats.Found,
 			"missing":          stats.Missing,
 		})
+	}
+	return 0
+}
+
+func checkEnrichCompliance(cfg *config.Config, stats enricher.Stats, asJSON, showWhy bool, stderr io.Writer) int {
+	if cfg == nil {
+		return 0
+	}
+	total := stats.Found + stats.Missing
+	rate := 0.0
+	if total > 0 {
+		rate = (float64(stats.Found) / float64(total)) * 100.0
+	}
+	if cfg.Compliance.FailOnMissing && stats.Missing > 0 {
+		return emitFixForward(stderr, asJSON, showWhy,
+			"BOMHOUND_COMPLIANCE_GATE_FAILED",
+			fmt.Sprintf("Compliance gate paused: %d component(s) missing copyright attribution", stats.Missing),
+			"bomhound explain attribution --why",
+			"Missing copyright attributions can violate Apache-2.0 §4c and 17 U.S.C. §1202 redistribution rules.",
+			"Review unmatched PURLs in .bomhound.yaml (add vanity_urls for custom Go domains or exclude internal private modules) and re-run bomhound.",
+			5)
+	}
+	if cfg.Compliance.MinCoveragePercent > 0 && total > 0 && rate < cfg.Compliance.MinCoveragePercent {
+		return emitFixForward(stderr, asJSON, showWhy,
+			"BOMHOUND_COMPLIANCE_COVERAGE_BELOW_MIN",
+			fmt.Sprintf("Compliance gate paused: %.1f%% copyright coverage is below required %.1f%%", rate, cfg.Compliance.MinCoveragePercent),
+			"bomhound explain apache-4c --why",
+			"Your .bomhound.yaml enforces a minimum copyright coverage threshold for release SBOMs.",
+			"Add custom vanity_urls or internal exclude rules in .bomhound.yaml to resolve remaining components before release.",
+			5)
 	}
 	return 0
 }

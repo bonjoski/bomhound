@@ -116,6 +116,9 @@ func runDoctorIO(args []string, stdout, stderr io.Writer) int {
 		Summary: "RFC 1918/loopback/metadata SSRF dialer & os.OpenRoot path confinement active",
 	})
 
+	// 5. Optional syft generator check (used only by `bomhound generate`).
+	checks = append(checks, checkSyftGenerator())
+
 	if jsonOut {
 		enc := json.NewEncoder(stdout)
 		enc.SetEscapeHTML(false)
@@ -145,6 +148,22 @@ func runDoctorIO(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+func checkSyftGenerator() doctorCheck {
+	if syftPath, err := resolveSyftBinary(""); err == nil {
+		return doctorCheck{
+			Name:    "syft_generator",
+			Status:  "pass",
+			Summary: fmt.Sprintf("Optional syft binary detected (%s) for `bomhound generate`", syftPath),
+		}
+	}
+	return doctorCheck{
+		Name:        "syft_generator",
+		Status:      "pass",
+		Summary:     "Optional syft binary not found on PATH (only needed for `bomhound generate`; `bomhound enrich` works standalone)",
+		Remediation: "brew install syft",
+	}
 }
 
 func checkAuthPosture() doctorCheck {
