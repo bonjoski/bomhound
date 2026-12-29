@@ -261,6 +261,40 @@ func TestNewSafeHTTPClient_BlocksLoopbackServer(t *testing.T) {
 	}
 }
 
+func TestCheckRedirectWithMax(t *testing.T) {
+	defer resetLookupIP()
+	lookupIP = func(ctx context.Context, network, host string) ([]net.IP, error) {
+		if host == "safe.example.com" {
+			return []net.IP{net.ParseIP("93.184.216.34")}, nil
+		}
+		return nil, errors.New("unknown host")
+	}
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://safe.example.com/next", nil)
+	via2 := []*http.Request{
+		{URL: &url.URL{Scheme: "https", Host: "safe.example.com", Path: "/1"}},
+		{URL: &url.URL{Scheme: "https", Host: "safe.example.com", Path: "/2"}},
+	}
+	if err := checkRedirectWithMax(req, via2[:0], 0); !errors.Is(err, ErrTooManyRedirects) {
+		t.Fatalf("maxHops=0 should block first redirect, got: %v", err)
+	}
+	if err := checkRedirectWithMax(req, via2[:1], -1); !errors.Is(err, ErrTooManyRedirects) {
+		t.Fatalf("negative maxHops should clamp to 0 and block, got: %v", err)
+	}
+	if err := checkRedirectWithMax(req, via2, 2); !errors.Is(err, ErrTooManyRedirects) {
+		t.Fatalf("maxHops=2 should block on len(via)==2, got: %v", err)
+	}
+	if err := checkRedirectWithMax(req, via2, 10); err != nil {
+		t.Fatalf("maxHops=10 should allow len(via)==2, got: %v", err)
+	}
+	via10 := make([]*http.Request, 10)
+	for i := range via10 {
+		via10[i] = &http.Request{URL: &url.URL{Scheme: "https", Host: "safe.example.com", Path: "/step"}}
+	}
+	if err := checkRedirectWithMax(req, via10, 99); !errors.Is(err, ErrTooManyRedirects) {
+		t.Fatalf("maxHops=99 should clamp to 10 and block on len(via)==10, got: %v", err)
+	}
+}
+
 func TestNewSafeHTTPClient_Configuration(t *testing.T) {
 	client := NewSafeHTTPClient(5 * time.Second)
 	if client.Timeout != 5*time.Second {

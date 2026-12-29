@@ -289,3 +289,5 @@ bomhound policy manifest
 # Validate an EPVP v1 policy envelope via stdin (exits 0 if valid, 1 if invalid)
 echo '{"protocol_version":"1.0","tool":"bomhound","policy":{"require_copyright_notice":true,"strict_license_attribution":true}}' | bomhound policy validate --stdin
 ```
+
+When `BONJOSKI_POLICY_BOMHOUND` is set in the environment, `bomhound` validates it fail-closed at startup (`<=64 KiB`, strict PPMS v1 schema, unknown-field and trailing-token rejection, redacted `UB-CLI-v2` errors on exit `10`) and enforces `disallowed_licenses`, `strict_license_attribution`, `require_copyright_notice`, and `max_redirect_hops` across enrichment paths (`resolve_vanity_domains` and `offline_license_cache` are advisory schema fields; `--help`, `version`, `doctor`, `policy manifest`, and `policy validate` remain exempt).

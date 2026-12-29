@@ -15,8 +15,8 @@ import (
 var (
 	// ErrBlockedIP is returned when an address resolves to a restricted/private/loopback IP.
 	ErrBlockedIP = errors.New("access to blocked IP address denied")
-	// ErrTooManyRedirects is returned when exceeding the 3-redirect limit.
-	ErrTooManyRedirects = errors.New("stopped after 3 redirects")
+	// ErrTooManyRedirects is returned when the redirect hop cap is exceeded.
+	ErrTooManyRedirects = errors.New("stopped after exceeding redirect limit")
 	// ErrInsecureRedirectScheme is returned when redirecting to a non-HTTPS scheme.
 	ErrInsecureRedirectScheme = errors.New("redirect to non-HTTPS scheme prohibited")
 )
@@ -176,8 +176,21 @@ func SafeDialContextWithDialer(ctx context.Context, network, addr string, dialer
 // 3. Validates redirect destination IPs against the safe IP filter
 // 4. Strips Authorization header on cross-origin redirects
 func CheckRedirect(req *http.Request, via []*http.Request) error {
-	if len(via) >= 3 {
-		return ErrTooManyRedirects
+	return checkRedirectWithMax(req, via, 3)
+}
+
+func checkRedirectWithMax(req *http.Request, via []*http.Request, maxHops int) error {
+	if maxHops < 0 {
+		maxHops = 0
+	}
+	if maxHops > 10 {
+		maxHops = 10
+	}
+	if len(via) >= maxHops {
+		if maxHops == 3 {
+			return ErrTooManyRedirects
+		}
+		return fmt.Errorf("%w (%d)", ErrTooManyRedirects, maxHops)
 	}
 
 	if req.URL == nil || !strings.EqualFold(req.URL.Scheme, "https") {
@@ -229,6 +242,11 @@ func NewClient(timeout time.Duration) *http.Client {
 // NewSafeHTTPClient returns an *http.Client configured with SSRF protection,
 // safe dialer/transport, and secure redirect handling.
 func NewSafeHTTPClient(timeout time.Duration) *http.Client {
+	return NewSafeHTTPClientWithMaxRedirects(timeout, 3)
+}
+
+// NewSafeHTTPClientWithMaxRedirects returns an *http.Client enforcing maxHops (0..10) redirects.
+func NewSafeHTTPClientWithMaxRedirects(timeout time.Duration, maxHops int) *http.Client {
 	dialer := NewSafeDialer(timeout)
 
 	transport := &http.Transport{
@@ -243,8 +261,10 @@ func NewSafeHTTPClient(timeout time.Duration) *http.Client {
 	}
 
 	return &http.Client{
-		Timeout:       timeout,
-		Transport:     transport,
-		CheckRedirect: CheckRedirect,
+		Timeout:   timeout,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return checkRedirectWithMax(req, via, maxHops)
+		},
 	}
 }

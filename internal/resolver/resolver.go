@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/bonjoski/bomhound/internal/safehttp"
@@ -15,21 +16,41 @@ import (
 
 var npmRegistryBase = "https://registry.npmjs.org/"
 
-var defaultHTTPClient = safehttp.NewClient(10 * time.Second)
+var defaultHTTPClient atomic.Pointer[http.Client]
+
+func init() {
+	defaultHTTPClient.Store(safehttp.NewClient(10 * time.Second))
+}
+
+func getDefaultHTTPClient() *http.Client {
+	if c := defaultHTTPClient.Load(); c != nil {
+		return c
+	}
+	return safehttp.NewClient(10 * time.Second)
+}
 
 // SetHTTPClient allows overriding the HTTP client (useful for unit tests with httptest.Server).
 func SetHTTPClient(client *http.Client) func() {
-	prev := defaultHTTPClient
-	defaultHTTPClient = client
+	prev := defaultHTTPClient.Swap(client)
 	return func() {
-		defaultHTTPClient = prev
+		defaultHTTPClient.Store(prev)
+	}
+}
+
+// NewResolveFunc returns a PURL repository resolver bound to a dedicated *http.Client.
+func NewResolveFunc(client *http.Client) func(purl string) (string, error) {
+	return func(purl string) (string, error) {
+		if strings.HasPrefix(purl, "pkg:npm/") {
+			return resolveNpmWithClient(client, purl)
+		}
+		return "", nil
 	}
 }
 
 // ResolveRepoURL attempts to find the source repository URL for a given PURL.
 func ResolveRepoURL(purl string) (string, error) {
 	if strings.HasPrefix(purl, "pkg:npm/") {
-		return resolveNpm(purl)
+		return resolveNpmWithClient(getDefaultHTTPClient(), purl)
 	}
 	return "", nil
 }
@@ -41,7 +62,10 @@ type npmPackageInfo struct {
 	} `json:"repository"`
 }
 
-func resolveNpm(purl string) (string, error) {
+func resolveNpmWithClient(client *http.Client, purl string) (string, error) {
+	if client == nil {
+		client = getDefaultHTTPClient()
+	}
 	if !strings.HasPrefix(purl, "pkg:npm/") {
 		return "", fmt.Errorf("invalid npm purl: %s", purl)
 	}
@@ -90,7 +114,7 @@ func resolveNpm(purl string) (string, error) {
 	base := strings.TrimRight(npmRegistryBase, "/")
 	reqURL := base + "/" + escapedPath
 
-	resp, err := defaultHTTPClient.Get(reqURL)
+	resp, err := client.Get(reqURL)
 	if err != nil {
 		return "", fmt.Errorf("failed to fetch npm registry: %w", err)
 	}

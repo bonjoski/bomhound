@@ -19,6 +19,7 @@
 - `bomhound cache <inspect|vacuum|clean> [--dir <path>] [--json]`: Inspects, vacuums stale temp/lock or expired negative entries, or cleans `~/.cache/bomhound/`.
 - `bomhound explain [attribution|cyclonedx|apache-4c|dmca-1202|sbom] [--why] [--json]`: Explains compliance and attestation concepts.
 - `bomhound policy <manifest|validate --stdin>`: Emits PPMS v1 manifest JSON or validates EPVP v1 policy envelopes over stdin.
+- Startup EPVP enforcement: `BONJOSKI_POLICY_BOMHOUND` (`<=64 KiB` JSON) is validated fail-closed at startup (exit `10` redacted error; `--help`/`version`/`doctor`/`policy manifest`/`policy validate` exempt) and enforces `disallowed_licenses`, `strict_license_attribution`, `require_copyright_notice`, and `max_redirect_hops` across enrichment paths (`resolve_vanity_domains` and `offline_license_cache` are advisory schema fields).
 - `bomhound completion <bash|zsh|fish>` & `bomhound version`: Generates shell completions or prints version.
 
 ## Exit Codes & Pipe Safety

@@ -4,21 +4,26 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/bonjoski/bomhound/internal/auth"
 	"github.com/bonjoski/bomhound/internal/cache"
 	"github.com/bonjoski/bomhound/internal/config"
 	"github.com/bonjoski/bomhound/internal/copyright"
 	"github.com/bonjoski/bomhound/internal/enricher"
+	"github.com/bonjoski/bomhound/internal/parser"
 	"github.com/bonjoski/bomhound/internal/resolver"
+	"github.com/bonjoski/bomhound/internal/safehttp"
 	"github.com/bonjoski/bomhound/internal/utils"
 	"github.com/bonjoski/bomhound/pkg/bomhound"
+	"github.com/bonjoski/bomhound/pkg/epvp"
 	"github.com/bonjoski/bomhound/pkg/ux"
 	"golang.org/x/term"
 )
@@ -74,6 +79,10 @@ Flags:`)
 }
 
 func runCLI(cliArgs []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if preCode := startupPolicyPreflight(cliArgs, stderr); preCode != 0 {
+		return preCode
+	}
+
 	if len(cliArgs) > 0 {
 		switch cliArgs[0] {
 		case "generate":
@@ -238,15 +247,34 @@ func runCLI(cliArgs []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	// Initialize Dependencies
 	finder := copyright.NewFinder(token)
 	res := enricher.ResolverFunc(resolver.ResolveRepoURL)
+	epvpPol, epvpActive, envErr := epvp.LoadFromEnv()
+	if envErr != nil {
+		return renderInvalidPolicyError(cliArgs, stderr, envErr)
+	}
+	if epvpActive {
+		res = enricher.ResolverFunc(resolver.NewResolveFunc(safehttp.NewSafeHTTPClientWithMaxRedirects(10*time.Second, epvpPol.MaxRedirectHops)))
+	}
 
 	// Initialize Enricher
 	e := enricher.NewEnricher(finder, res, *concurrency, c, cfg)
 
 	// 1. Process STDIN Stream Mode (UNIX Pipe)
 	if isStdin {
-		stats, err := e.EnrichStream(ctx, stdin, stdout)
+		cdxBOM, cdxFormat, pErr := parser.ParseSBOMReader(stdin)
+		if pErr != nil {
+			slog.Error("Stream decoding failed", "error", pErr)
+			return 1
+		}
+		stats, err := e.EnrichBOM(ctx, cdxBOM)
 		if err != nil {
 			slog.Error("Stream enrichment failed", "error", err)
+			return 1
+		}
+		if code := enforceEPVPOnBOM(cdxBOM, epvpPol, epvpActive, stderr, asJSON, *showWhy); code != 0 {
+			return code
+		}
+		if err := parser.EncodeSBOM(cdxBOM, cdxFormat, stdout); err != nil {
+			slog.Error("Stream encoding failed", "error", err)
 			return 1
 		}
 		slog.Info("Stream enrichment complete", "found", stats.Found, "missing", stats.Missing)
@@ -302,6 +330,16 @@ func runCLI(cliArgs []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 
 		if *dryRun || *diffMode {
+			if epvpActive {
+				cdxBOM, _, pErr := parser.ParseSBOM(inputPath)
+				if pErr != nil {
+					slog.Error("Error parsing SBOM", "file", inputPath, "error", pErr)
+					return 1
+				}
+				if code := enforceEPVPOnBOM(cdxBOM, epvpPol, epvpActive, stderr, asJSON, *showWhy); code != 0 {
+					return code
+				}
+			}
 			_, _ = fmt.Fprintf(stderr, "[DRY-RUN] %s -> %s (no files modified)\n", inputPath, outputPath)
 			perFileStats = append(perFileStats, fileStats{
 				filename: filename,
@@ -312,9 +350,21 @@ func runCLI(cliArgs []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 
 		// Run Enrichment
-		stats, err := e.Enrich(ctx, inputPath, outputPath)
+		cdxBOM, cdxFormat, err := parser.ParseSBOM(inputPath)
+		if err != nil {
+			slog.Error("Error parsing SBOM", "file", inputPath, "error", err)
+			continue
+		}
+		stats, err := e.EnrichBOM(ctx, cdxBOM)
 		if err != nil {
 			slog.Error("Error enriching SBOM", "file", inputPath, "error", err)
+			continue
+		}
+		if code := enforceEPVPOnBOM(cdxBOM, epvpPol, epvpActive, stderr, asJSON, *showWhy); code != 0 {
+			return code
+		}
+		if err := parser.SaveSBOM(cdxBOM, cdxFormat, outputPath); err != nil {
+			slog.Error("Error saving SBOM", "file", inputPath, "error", err)
 			continue
 		}
 
@@ -427,6 +477,64 @@ func runCLI(cliArgs []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			"coverage_pct":    rate,
 			"files":           files,
 		})
+	}
+	return 0
+}
+
+func isPolicyExemptCommand(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	cmd := args[0]
+	var sub string
+	if len(args) > 1 {
+		sub = args[1]
+	}
+	switch cmd {
+	case "help", "-h", "-help", "--help", "version", "-v", "-version", "--version", "doctor":
+		return true
+	case "policy":
+		return sub == "manifest" || sub == "validate" || sub == "help" || sub == "-h" || sub == "-help" || sub == "--help"
+	}
+	if len(args) == 2 && (sub == "-h" || sub == "-help" || sub == "--help") {
+		switch cmd {
+		case "generate", "enrich", "vex", "bundle", "cache", "explain", "completion":
+			return true
+		}
+	}
+	return false
+}
+
+func wantsStartupJSON(args []string, _ io.Writer) bool {
+	return wantsBomhoundJSON(args, os.Getenv)
+}
+
+func renderInvalidPolicyError(args []string, stderr io.Writer, pErr error) int {
+	field := "$"
+	var pe *epvp.PolicyError
+	if errors.As(pErr, &pe) && pe.Field != "" {
+		field = pe.Field
+	}
+	ffe := &ux.FixForwardError{
+		Tool:           "bomhound",
+		Code:           "BOMHOUND_POLICY_INVALID",
+		EnvVar:         epvp.PolicyEnvVar,
+		Field:          field,
+		Summary:        ux.SanitizeSingleLine(pErr.Error()),
+		RemediationCmd: "bomhound policy validate --stdin",
+		WhyOneLiner:    "BONJOSKI_POLICY_BOMHOUND failed fail-closed PPMS v1 schema validation at startup.",
+		ExitCode:       10,
+	}
+	_ = ffe.Render(stderr, wantsStartupJSON(args, stderr), wantsBomhoundWhy(args))
+	return 10
+}
+
+func startupPolicyPreflight(args []string, stderr io.Writer) int {
+	if isPolicyExemptCommand(args) {
+		return 0
+	}
+	if _, _, pErr := epvp.LoadFromEnv(); pErr != nil {
+		return renderInvalidPolicyError(args, stderr, pErr)
 	}
 	return 0
 }

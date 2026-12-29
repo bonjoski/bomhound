@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	cdx "github.com/CycloneDX/cyclonedx-go"
 	"github.com/bonjoski/bomhound/internal/auth"
@@ -18,8 +20,11 @@ import (
 	"github.com/bonjoski/bomhound/internal/enricher"
 	"github.com/bonjoski/bomhound/internal/parser"
 	"github.com/bonjoski/bomhound/internal/resolver"
+	"github.com/bonjoski/bomhound/internal/safehttp"
 	"github.com/bonjoski/bomhound/pkg/aibom"
 	"github.com/bonjoski/bomhound/pkg/bomhound"
+	"github.com/bonjoski/bomhound/pkg/epvp"
+	"github.com/bonjoski/bomhound/pkg/ux"
 	"golang.org/x/term"
 )
 
@@ -166,6 +171,27 @@ func enrichParsedBOM(
 	stdin io.Reader,
 	stdout, stderr io.Writer,
 ) int {
+	epvpPol, epvpActive, envErr := epvp.LoadFromEnv()
+	if envErr != nil {
+		field := "$"
+		var pe *epvp.PolicyError
+		if errors.As(envErr, &pe) && pe.Field != "" {
+			field = pe.Field
+		}
+		ffe := &ux.FixForwardError{
+			Tool:           "bomhound",
+			Code:           "BOMHOUND_POLICY_INVALID",
+			EnvVar:         epvp.PolicyEnvVar,
+			Field:          field,
+			Summary:        ux.SanitizeSingleLine(envErr.Error()),
+			RemediationCmd: "bomhound policy validate --stdin",
+			WhyOneLiner:    "BONJOSKI_POLICY_BOMHOUND failed fail-closed PPMS v1 schema validation.",
+			ExitCode:       10,
+		}
+		_ = ffe.Render(stderr, opts.asJSON, opts.showWhy)
+		return 10
+	}
+
 	var stats enricher.Stats
 	var cfg *config.Config
 	// Online copyright enrichment unless --offline is specified.
@@ -215,6 +241,9 @@ func enrichParsedBOM(
 
 		finder := copyright.NewFinder(token)
 		res := enricher.ResolverFunc(resolver.ResolveRepoURL)
+		if epvpActive {
+			res = enricher.ResolverFunc(resolver.NewResolveFunc(safehttp.NewSafeHTTPClientWithMaxRedirects(10*time.Second, epvpPol.MaxRedirectHops)))
+		}
 		e := enricher.NewEnricher(finder, res, opts.concurrency, c, cfg)
 		gotStats, err := e.EnrichBOM(ctx, cdxBOM)
 		if err != nil {
@@ -239,6 +268,10 @@ func enrichParsedBOM(
 				"bomhound explain sbom --why", "", "", 1)
 		}
 		aiInjected = true
+	}
+
+	if code := enforceEPVPOnBOM(cdxBOM, epvpPol, epvpActive, stderr, opts.asJSON, opts.showWhy); code != 0 {
+		return code
 	}
 
 	if opts.dryRun || opts.diffMode {
@@ -338,6 +371,107 @@ func componentCount(bom *cdx.BOM) int {
 		return 0
 	}
 	return len(*bom.Components)
+}
+
+func enforceEPVPOnBOM(cdxBOM *cdx.BOM, epvpPol epvp.Policy, epvpActive bool, stderr io.Writer, asJSON, showWhy bool) int {
+	if !epvpActive {
+		return 0
+	}
+	comps, depthErr := bomComponentsToCompliance(cdxBOM)
+	pErr := depthErr
+	if pErr == nil {
+		pErr = epvpPol.CheckComponents(comps)
+	}
+	if pErr != nil {
+		field := "$"
+		var pe *epvp.PolicyError
+		if errors.As(pErr, &pe) && pe.Field != "" {
+			field = pe.Field
+		}
+		ffe := &ux.FixForwardError{
+			Tool:           "bomhound",
+			Code:           "BOMHOUND_POLICY_BLOCK",
+			EnvVar:         epvp.PolicyEnvVar,
+			Field:          field,
+			Summary:        ux.SanitizeSingleLine(pErr.Error()),
+			RemediationCmd: "bomhound policy manifest",
+			WhyOneLiner:    "BONJOSKI_POLICY_BOMHOUND enforces fail-closed license attribution, disallowed-license, and copyright gates.",
+			ExitCode:       10,
+		}
+		_ = ffe.Render(stderr, asJSON, showWhy)
+		return 10
+	}
+	return 0
+}
+
+func bomComponentsToCompliance(bom *cdx.BOM) ([]epvp.ComponentCompliance, error) {
+	if bom == nil {
+		return nil, nil
+	}
+	var out []epvp.ComponentCompliance
+	if bom.Metadata != nil && bom.Metadata.Component != nil {
+		if err := collectComponentCompliance(bom.Metadata.Component, 0, &out); err != nil {
+			return nil, err
+		}
+	}
+	if bom.Components != nil {
+		for i := range *bom.Components {
+			if err := collectComponentCompliance(&(*bom.Components)[i], 0, &out); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return out, nil
+}
+
+func collectComponentCompliance(comp *cdx.Component, depth int, out *[]epvp.ComponentCompliance) error {
+	if comp == nil {
+		return nil
+	}
+	if depth > 32 {
+		return &epvp.PolicyError{
+			Field:   "$",
+			Code:    "LIMIT_EXCEEDED",
+			Message: "SBOM component nesting depth exceeds 32 levels",
+		}
+	}
+	var lics []string
+	if comp.Licenses != nil {
+		for _, c := range *comp.Licenses {
+			if c.Expression != "" {
+				lics = append(lics, c.Expression)
+			}
+			if c.License != nil {
+				if c.License.ID != "" {
+					lics = append(lics, c.License.ID)
+				} else if c.License.Name != "" {
+					lics = append(lics, c.License.Name)
+				}
+			}
+		}
+	}
+	hasCopy := strings.TrimSpace(comp.Copyright) != ""
+	if !hasCopy && comp.Evidence != nil && comp.Evidence.Copyright != nil {
+		for _, ec := range *comp.Evidence.Copyright {
+			if strings.TrimSpace(ec.Text) != "" {
+				hasCopy = true
+				break
+			}
+		}
+	}
+	*out = append(*out, epvp.ComponentCompliance{
+		Name:         comp.Name,
+		Licenses:     lics,
+		HasCopyright: hasCopy,
+	})
+	if comp.Components != nil {
+		for i := range *comp.Components {
+			if err := collectComponentCompliance(&(*comp.Components)[i], depth+1, out); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func printEnrichUsage(w io.Writer) {

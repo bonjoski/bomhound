@@ -85,7 +85,7 @@ func FetchGoImportMeta(importPath string) (string, error) {
 		return "", fmt.Errorf("malformed vanity lookup URL for %q", trimmed)
 	}
 
-	resp, err := defaultHTTPClient.Get(reqURL.String())
+	resp, err := getDefaultHTTPClient().Get(reqURL.String())
 	if err != nil {
 		return "", fmt.Errorf("fetching go-import meta: %w", err)
 	}
