@@ -44,11 +44,15 @@ vulncheck:
 
 lint:
 	@echo "Running linter..."
-	@command -v $(GOPATH)/bin/golangci-lint >/dev/null 2>&1 || { \
-		echo "Installing golangci-lint..."; \
-		go install github.com/golangci/golangci-lint/cmd/golangci-lint@latest; \
-	}
-	$(GOPATH)/bin/golangci-lint run
+	@if command -v golangci-lint >/dev/null 2>&1; then \
+		golangci-lint run ./...; \
+	elif [ -x "$(GOPATH)/bin/golangci-lint" ]; then \
+		"$(GOPATH)/bin/golangci-lint" run ./...; \
+	else \
+		echo "Installing golangci-lint v2.16.0..."; \
+		go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0 && \
+		"$(GOPATH)/bin/golangci-lint" run ./...; \
+	fi
 
 help:
 	@echo "Available targets:"
