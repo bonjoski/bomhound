@@ -1,6 +1,7 @@
 package pqc
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"encoding/hex"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -234,5 +236,18 @@ func TestVerifyDigestSet_FailClosedANDSemantics(t *testing.T) {
 	// Malformed sha256 alongside valid sha512 MUST fail closed.
 	if err := VerifyDigestSet(map[string]string{"sha512": d.SHA512, "sha256": "not-hex"}, d, true); !errors.Is(err, ErrDigestMismatch) {
 		t.Fatalf("expected ErrDigestMismatch for malformed sha256, got: %v", err)
+	}
+}
+
+func TestPQCContractShiftsAfterKitMigration(t *testing.T) {
+	if _, err := ParseMLDSA87PrivateKeyInline(rfc8032Ed25519PKCS8PEM + "\nTRAILING_GARBAGE"); err == nil || errors.Is(err, ErrLegacyRejectedStrict) {
+		t.Fatalf("expected trailing-data PEM error (not ErrLegacyRejectedStrict bypass), got: %v", err)
+	}
+	if err := mapFSConfineErr(syscall.ELOOP); !errors.Is(err, ErrSymlinkViolation) {
+		t.Fatalf("expected syscall.ELOOP to map to ErrSymlinkViolation, got: %v", err)
+	}
+	d, err := HashReaderDual(bytes.NewReader([]byte("bomhound-digest-test")))
+	if err != nil || d.SHA512 == "" || d.SHA256 == "" {
+		t.Fatalf("HashReaderDual failed: d=%+v err=%v", d, err)
 	}
 }

@@ -152,3 +152,44 @@ func TestAdversarial_ContentAddressedDirStore(t *testing.T) {
 
 	wg.Wait()
 }
+
+func TestCacheSavePreservesExistingParentDirMode(t *testing.T) {
+	parent := filepath.Join(t.TempDir(), "shared-worktree")
+	if err := os.MkdirAll(parent, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(parent, 0755); err != nil {
+		t.Fatal(err)
+	}
+	c := New()
+	c.SetLicense("pkg:golang/example.org/mod@v1.0.0", "Apache-2.0")
+	if err := c.Save(filepath.Join(parent, "sbom-cache.json")); err != nil {
+		t.Fatalf("Save in existing 0755 parent failed: %v", err)
+	}
+	fi, err := os.Stat(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0755 {
+		t.Fatalf("Save mutated existing parent dir mode: got %04o, want 0755", fi.Mode().Perm())
+	}
+}
+
+func TestWriteDirEntryFailsClosedOnLockError(t *testing.T) {
+	dir := t.TempDir()
+	c := New()
+	if err := c.SetDirStore(dir); err != nil {
+		t.Fatal(err)
+	}
+	lockPath := filepath.Join(dir, "entries", ".dir.lock")
+	if err := os.Symlink(filepath.Join(dir, "outside.txt"), lockPath); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+	err := c.writeDirEntry("pkg:golang/example.org/fail@v1.0.0", dirEntry{
+		PURL:    "pkg:golang/example.org/fail@v1.0.0",
+		License: "MIT",
+	})
+	if err == nil {
+		t.Fatal("expected writeDirEntry to fail closed when .dir.lock is a symlink")
+	}
+}

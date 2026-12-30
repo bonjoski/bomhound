@@ -1,11 +1,9 @@
 package pqc
 
 import (
+	"bytes"
 	"crypto/ed25519"
-	"crypto/fips140"
 	"crypto/mldsa"
-	"crypto/sha256"
-	"crypto/sha512"
 	"crypto/subtle"
 	"crypto/x509"
 	"encoding/base64"
@@ -15,23 +13,25 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
-	"runtime"
 	"strings"
+
+	kitfsconfine "github.com/bonjoski/kit/fsconfine"
+	kitintegrity "github.com/bonjoski/kit/integrity"
+	kitpqc "github.com/bonjoski/kit/pqc"
 )
 
 const (
 	// AlgMLDSA87 identifies NIST FIPS 204 ML-DSA-87 (CNSA 2.0 Level 5).
-	AlgMLDSA87 = "ML-DSA-87"
+	AlgMLDSA87 = kitpqc.AlgMLDSA87
 	// AlgEd25519 identifies legacy classical Ed25519 (read-only verification during migration).
-	AlgEd25519 = "Ed25519"
+	AlgEd25519 = kitpqc.AlgEd25519
 
 	// MLDSA87SeedSize is the exact 32-byte FIPS 204 seed length for ML-DSA-87.
-	MLDSA87SeedSize = mldsa.PrivateKeySize
+	MLDSA87SeedSize = kitpqc.MLDSA87SeedSize
 	// MLDSA87PublicKeySize is the exact 2,592-byte encoded public key length for ML-DSA-87.
-	MLDSA87PublicKeySize = 2592
+	MLDSA87PublicKeySize = kitpqc.MLDSA87PublicKeySize
 	// MLDSA87SignatureSize is the exact 4,627-byte signature length for ML-DSA-87.
-	MLDSA87SignatureSize = 4627
+	MLDSA87SignatureSize = kitpqc.MLDSA87SignatureSize
 
 	// CNSA2StrictEnv enables exclusive CNSA 2.0 verification (rejecting legacy Ed25519 / SHA-256-only).
 	CNSA2StrictEnv = "BOMHOUND_CNSA2_STRICT"
@@ -41,15 +41,15 @@ const (
 
 var (
 	// ErrInvalidMLDSA87Key indicates a malformed or non-ML-DSA-87 key.
-	ErrInvalidMLDSA87Key = errors.New("pqc: invalid ML-DSA-87 key")
+	ErrInvalidMLDSA87Key = kitpqc.ErrInvalidMLDSA87Key
 	// ErrInvalidSignature indicates cryptographic signature verification failed.
-	ErrInvalidSignature = errors.New("pqc: signature verification failed")
+	ErrInvalidSignature = kitpqc.ErrInvalidSignature
 	// ErrLegacyRejectedStrict indicates a legacy classical signature or digest was rejected under CNSA 2.0 strict mode.
-	ErrLegacyRejectedStrict = errors.New("pqc: legacy classical algorithm rejected in CNSA 2.0 strict mode")
+	ErrLegacyRejectedStrict = kitpqc.ErrLegacyRejectedStrict
 	// ErrInsecureKeyPerms indicates a private key file on disk has unsafe permissions (must be 0600).
 	ErrInsecureKeyPerms = errors.New("pqc: private key file has insecure permissions (expected 0600)")
 	// ErrFIPSModuleIncompatible indicates Go FIPS 140-3 module v1.0.0 cannot execute ML-DSA-87.
-	ErrFIPSModuleIncompatible = errors.New("pqc: Go FIPS 140-3 module v1.0.0 does not support crypto/mldsa (requires >= v1.26.0)")
+	ErrFIPSModuleIncompatible = kitpqc.ErrFIPSModuleIncompatible
 	// ErrDigestMismatch indicates a cryptographic digest mismatch or invalid digest format.
 	ErrDigestMismatch = errors.New("pqc: cryptographic digest mismatch")
 	// ErrSymlinkViolation indicates a refused symlink or path traversal while accessing key or artifact material.
@@ -58,10 +58,7 @@ var (
 
 // DualDigests holds paired CNSA 2.0 primary SHA-512 and external interop SHA-256 hex digests
 // computed over the exact same byte stream.
-type DualDigests struct {
-	SHA512 string
-	SHA256 string
-}
+type DualDigests = kitintegrity.DualDigest
 
 // VerifyingKey represents a trusted public key strictly pinned to its cryptographic algorithm
 // (ML-DSA-87 primary, or legacy Ed25519 for read-only verification during migration).
@@ -70,112 +67,38 @@ type VerifyingKey struct {
 	Ed25519 ed25519.PublicKey
 }
 
-// IsZero reports whether no public key is populated.
-func (k VerifyingKey) IsZero() bool {
-	return k.MLDSA87 == nil && len(k.Ed25519) == 0
+func (k VerifyingKey) toKit() kitpqc.VerifyingKey {
+	return kitpqc.VerifyingKey{MLDSA87: k.MLDSA87, Ed25519: k.Ed25519}
 }
+
+// IsZero reports whether no public key is populated.
+func (k VerifyingKey) IsZero() bool { return k.toKit().IsZero() }
 
 // Validate ensures the key is populated, unambiguous, and matches exact parameter bounds.
-func (k VerifyingKey) Validate() error {
-	hasMLDSA := k.MLDSA87 != nil
-	hasEd := len(k.Ed25519) > 0
-	if !hasMLDSA && !hasEd {
-		return fmt.Errorf("%w: empty verifying key", ErrInvalidSignature)
-	}
-	if hasMLDSA && hasEd {
-		return fmt.Errorf("%w: ambiguous verifying key contains both ML-DSA-87 and Ed25519", ErrInvalidSignature)
-	}
-	if hasMLDSA {
-		if k.MLDSA87.Parameters() != mldsa.MLDSA87() {
-			return fmt.Errorf("%w: public key parameter set is not ML-DSA-87", ErrInvalidMLDSA87Key)
-		}
-		return nil
-	}
-	if len(k.Ed25519) != ed25519.PublicKeySize {
-		return fmt.Errorf("%w: invalid Ed25519 public key length %d", ErrInvalidSignature, len(k.Ed25519))
-	}
-	return nil
-}
+func (k VerifyingKey) Validate() error { return k.toKit().Validate() }
 
 // Algorithm returns AlgMLDSA87, AlgEd25519, or "" if empty/ambiguous.
-func (k VerifyingKey) Algorithm() string {
-	if err := k.Validate(); err != nil {
-		return ""
-	}
-	if k.MLDSA87 != nil {
-		return AlgMLDSA87
-	}
-	return AlgEd25519
-}
+func (k VerifyingKey) Algorithm() string { return k.toKit().Algorithm() }
 
 // RawBytes returns the canonical public key byte encoding.
-func (k VerifyingKey) RawBytes() []byte {
-	if err := k.Validate(); err != nil {
-		return nil
-	}
-	if k.MLDSA87 != nil {
-		return k.MLDSA87.Bytes()
-	}
-	out := make([]byte, ed25519.PublicKeySize)
-	copy(out, k.Ed25519)
-	return out
-}
+func (k VerifyingKey) RawBytes() []byte { return k.toKit().RawBytes() }
 
 // KeyID returns a deterministic 128-bit lowercase hex SHA-512 fingerprint of the public key bytes.
-func (k VerifyingKey) KeyID() string {
-	raw := k.RawBytes()
-	if len(raw) == 0 {
-		return ""
-	}
-	sum := sha512.Sum512(raw)
-	return hex.EncodeToString(sum[:16])
-}
+func (k VerifyingKey) KeyID() string { return k.toKit().KeyID() }
 
 // Verify verifies sig over msg strictly pinned to this key's algorithm.
 // Legacy Ed25519 keys fail closed with ErrLegacyRejectedStrict when strict or BOMHOUND_CNSA2_STRICT is active.
 func (k VerifyingKey) Verify(msg, sig []byte, strict bool) error {
-	if err := k.Validate(); err != nil {
-		return err
-	}
-	if k.MLDSA87 != nil {
-		if err := CheckFIPS140Compat(); err != nil {
-			return err
-		}
-		pub := k.MLDSA87
-		if pub.Parameters() != mldsa.MLDSA87() {
-			return fmt.Errorf("%w: public key parameter set is not ML-DSA-87", ErrInvalidMLDSA87Key)
-		}
-		if len(sig) != MLDSA87SignatureSize {
-			return fmt.Errorf("%w: invalid ML-DSA-87 signature length %d (want %d)", ErrInvalidSignature, len(sig), MLDSA87SignatureSize)
-		}
-		if err := mldsa.Verify(pub, msg, sig, nil); err != nil {
-			return ErrInvalidSignature
-		}
-		return nil
-	}
-
-	if strict || IsCNSA2Strict() {
-		return fmt.Errorf("%w: Ed25519 verification blocked; re-sign with ML-DSA-87", ErrLegacyRejectedStrict)
-	}
-	if len(sig) != ed25519.SignatureSize {
-		return fmt.Errorf("%w: invalid Ed25519 signature length %d (want %d)", ErrInvalidSignature, len(sig), ed25519.SignatureSize)
-	}
-	// cbom:ignore-non-crypto reason="read-only legacy Ed25519 verification during CNSA 2.0 dual-verify transition"
-	if !ed25519.Verify(k.Ed25519, msg, sig) {
-		return ErrInvalidSignature
-	}
-	return nil
+	return k.toKit().Verify(msg, sig, strict || IsCNSA2Strict())
 }
 
 // VerifyingKeyFromMLDSA87 wraps a validated *mldsa.PublicKey in a VerifyingKey.
 func VerifyingKeyFromMLDSA87(pub *mldsa.PublicKey) (VerifyingKey, error) {
-	if pub == nil {
-		return VerifyingKey{}, fmt.Errorf("%w: nil ML-DSA-87 public key", ErrInvalidMLDSA87Key)
+	vk, err := kitpqc.VerifyingKeyFromMLDSA87(pub)
+	if err != nil {
+		return VerifyingKey{}, err
 	}
-	if pub.Parameters() != mldsa.MLDSA87() {
-		return VerifyingKey{}, fmt.Errorf("%w: parameter set is not ML-DSA-87", ErrInvalidMLDSA87Key)
-	}
-	return VerifyingKey{MLDSA87: pub}, nil
+	return VerifyingKey{MLDSA87: vk.MLDSA87}, nil
 }
 
 // IsCNSA2Strict reports whether CNSA 2.0 strict mode is enabled via BOMHOUND_CNSA2_STRICT.
@@ -186,98 +109,30 @@ func IsCNSA2Strict() bool {
 
 // CheckFIPS140Compat verifies that if Go FIPS 140-3 mode is active, the underlying
 // cryptographic module supports crypto/mldsa (>= v1.26.0, not v1.0.0).
-func CheckFIPS140Compat() error {
-	if !fips140.Enabled() && !fips140.Enforced() {
-		return nil
-	}
-	ver := strings.TrimSpace(fips140.Version())
-	if ver == "v1.0.0" {
-		return fmt.Errorf("%w: active module=%s", ErrFIPSModuleIncompatible, ver)
-	}
-	return nil
-}
+func CheckFIPS140Compat() error { return kitpqc.CheckFIPS140Compat() }
 
 // GenerateMLDSA87 generates a fresh FIPS 204 ML-DSA-87 keypair using Go 1.27 stdlib.
-func GenerateMLDSA87() (*mldsa.PrivateKey, error) {
-	if err := CheckFIPS140Compat(); err != nil {
-		return nil, err
-	}
-	priv, err := mldsa.GenerateKey(mldsa.MLDSA87())
-	if err != nil {
-		return nil, fmt.Errorf("generate ML-DSA-87 key: %w", err)
-	}
-	return priv, nil
-}
+func GenerateMLDSA87() (*mldsa.PrivateKey, error) { return kitpqc.GenerateMLDSA87() }
 
 // NewMLDSA87PrivateKeyFromSeed reconstructs an ML-DSA-87 private key from a 32-byte seed,
 // clearing the temporary seed buffer immediately after instantiation.
 func NewMLDSA87PrivateKeyFromSeed(seed []byte) (*mldsa.PrivateKey, error) {
-	if err := CheckFIPS140Compat(); err != nil {
-		return nil, err
-	}
-	if len(seed) != MLDSA87SeedSize {
-		return nil, fmt.Errorf("%w: expected %d-byte seed, got %d", ErrInvalidMLDSA87Key, MLDSA87SeedSize, len(seed))
-	}
-	var buf [MLDSA87SeedSize]byte
-	copy(buf[:], seed)
-	defer clear(buf[:])
-
-	priv, err := mldsa.NewPrivateKey(mldsa.MLDSA87(), buf[:])
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidMLDSA87Key, err)
-	}
-	return priv, nil
+	return kitpqc.NewMLDSA87PrivateKeyFromSeed(seed)
 }
 
 // ParseMLDSA87PublicKeyBytes validates exact 2,592-byte ML-DSA-87 public key bytes.
 func ParseMLDSA87PublicKeyBytes(raw []byte) (*mldsa.PublicKey, error) {
-	if len(raw) != MLDSA87PublicKeySize {
-		return nil, fmt.Errorf("%w: expected %d-byte public key, got %d", ErrInvalidMLDSA87Key, MLDSA87PublicKeySize, len(raw))
-	}
-	pub, err := mldsa.NewPublicKey(mldsa.MLDSA87(), raw)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidMLDSA87Key, err)
-	}
-	if pub.Parameters() != mldsa.MLDSA87() {
-		return nil, fmt.Errorf("%w: parameter set is not ML-DSA-87", ErrInvalidMLDSA87Key)
-	}
-	return pub, nil
+	return kitpqc.ParseMLDSA87PublicKeyBytes(raw)
 }
 
 // SignMLDSA87 signs msg using a validated ML-DSA-87 private key.
 func SignMLDSA87(priv *mldsa.PrivateKey, msg []byte) ([]byte, error) {
-	if err := CheckFIPS140Compat(); err != nil {
-		return nil, err
-	}
-	if priv == nil {
-		return nil, fmt.Errorf("%w: private key is nil", ErrInvalidMLDSA87Key)
-	}
-	if priv.PublicKey().Parameters() != mldsa.MLDSA87() {
-		return nil, fmt.Errorf("%w: private key parameter set is not ML-DSA-87", ErrInvalidMLDSA87Key)
-	}
-	sig, err := priv.Sign(nil, msg, nil)
-	if err != nil {
-		return nil, fmt.Errorf("ML-DSA-87 sign: %w", err)
-	}
-	if len(sig) != MLDSA87SignatureSize {
-		return nil, fmt.Errorf("ML-DSA-87 sign produced unexpected length %d", len(sig))
-	}
-	return sig, nil
+	return kitpqc.SignMLDSA87(priv, msg)
 }
 
 // EncodeMLDSA87PublicKeyPEM encodes an ML-DSA-87 public key into PKIX PEM format.
 func EncodeMLDSA87PublicKeyPEM(pub *mldsa.PublicKey) ([]byte, error) {
-	if pub == nil {
-		return nil, fmt.Errorf("%w: nil ML-DSA-87 public key", ErrInvalidMLDSA87Key)
-	}
-	if pub.Parameters() != mldsa.MLDSA87() {
-		return nil, fmt.Errorf("%w: public key parameter set is not ML-DSA-87", ErrInvalidMLDSA87Key)
-	}
-	der, err := x509.MarshalPKIXPublicKey(pub)
-	if err != nil {
-		return nil, fmt.Errorf("marshal PKIX ML-DSA-87 public key: %w", err)
-	}
-	return pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}), nil
+	return kitpqc.EncodeMLDSA87PublicKeyPEM(pub)
 }
 
 // EncodeVerifyingKeyPEM encodes a VerifyingKey (ML-DSA-87 or legacy Ed25519) into PKIX PEM format.
@@ -297,23 +152,11 @@ func EncodeVerifyingKeyPEM(k VerifyingKey) ([]byte, error) {
 
 // EncodeMLDSA87PrivateKeyPEM encodes an ML-DSA-87 private key into PKCS#8 PEM format.
 func EncodeMLDSA87PrivateKeyPEM(priv *mldsa.PrivateKey) ([]byte, error) {
-	if priv == nil {
-		return nil, fmt.Errorf("%w: nil ML-DSA-87 private key", ErrInvalidMLDSA87Key)
-	}
-	if priv.PublicKey().Parameters() != mldsa.MLDSA87() {
-		return nil, fmt.Errorf("%w: private key parameter set is not ML-DSA-87", ErrInvalidMLDSA87Key)
-	}
-	der, err := x509.MarshalPKCS8PrivateKey(priv)
-	if err != nil {
-		return nil, fmt.Errorf("marshal PKCS#8 ML-DSA-87 private key: %w", err)
-	}
-	defer clear(der)
-	return pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), nil
+	return kitpqc.EncodeMLDSA87PrivateKeyPEM(priv)
 }
 
 // ParseMLDSA87PrivateKeyFile loads an ML-DSA-87 private key strictly from a regular non-symlink
-// file on disk (enforcing 0600 permissions on non-Windows). Unlike ParseMLDSA87PrivateKey, a
-// missing file path fails closed with an I/O error instead of being decoded as an inline seed.
+// file on disk (enforcing 0600 permissions on non-Windows).
 func ParseMLDSA87PrivateKeyFile(path string) (*mldsa.PrivateKey, error) {
 	raw, err := readKeyFileStrict(path, true)
 	if err != nil {
@@ -333,7 +176,7 @@ func ParseMLDSA87PrivateKey(input string) (*mldsa.PrivateKey, error) {
 }
 
 // ParseMLDSA87PrivateKeyInline parses an ML-DSA-87 private key strictly from inline PEM, hex, or
-// base64 material without ever touching the filesystem.
+// padded 44-char base64 seed material without touching the local filesystem.
 func ParseMLDSA87PrivateKeyInline(raw string) (*mldsa.PrivateKey, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -341,34 +184,26 @@ func ParseMLDSA87PrivateKeyInline(raw string) (*mldsa.PrivateKey, error) {
 	}
 
 	if strings.Contains(raw, "-----BEGIN") {
-		block, _ := pem.Decode([]byte(raw))
-		if block == nil {
-			return nil, fmt.Errorf("%w: invalid PEM block for ML-DSA-87 private key", ErrInvalidMLDSA87Key)
+		priv, pemErr := kitpqc.ParseMLDSA87PrivateKeyPEM([]byte(raw))
+		if pemErr == nil {
+			return priv, nil
 		}
-		defer clear(block.Bytes)
-
-		if block.Type == "ML-DSA-87 SEED" || block.Type == "ML-DSA-87 PRIVATE KEY" {
-			return NewMLDSA87PrivateKeyFromSeed(block.Bytes)
+		block, rest := pem.Decode([]byte(raw))
+		if block != nil {
+			defer clear(block.Bytes)
+			if len(bytes.TrimSpace(rest)) == 0 && block.Type != "ML-DSA-87 SEED" && block.Type != "ML-DSA-87 PRIVATE KEY" {
+				if parsed, pErr := x509.ParsePKCS8PrivateKey(block.Bytes); pErr == nil {
+					if edKey, isEd := parsed.(ed25519.PrivateKey); isEd {
+						clear(edKey)
+						return nil, fmt.Errorf("%w: Ed25519 signing keys are deprecated under CNSA 2.0; generate or provide an ML-DSA-87 private key", ErrLegacyRejectedStrict)
+					}
+				}
+			}
 		}
-
-		parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes)
-		if err != nil {
-			return nil, fmt.Errorf("%w: parse PKCS#8 private key: %v", ErrInvalidMLDSA87Key, err)
-		}
-		if _, isEd := parsed.(ed25519.PrivateKey); isEd {
-			return nil, fmt.Errorf("%w: Ed25519 signing keys are deprecated under CNSA 2.0; generate or provide an ML-DSA-87 private key", ErrLegacyRejectedStrict)
-		}
-		priv, ok := parsed.(*mldsa.PrivateKey)
-		if !ok {
-			return nil, fmt.Errorf("%w: PKCS#8 private key is %T, expected *mldsa.PrivateKey", ErrInvalidMLDSA87Key, parsed)
-		}
-		if priv.PublicKey().Parameters() != mldsa.MLDSA87() {
-			return nil, fmt.Errorf("%w: PKCS#8 ML-DSA key is not ML-DSA-87", ErrInvalidMLDSA87Key)
-		}
-		return priv, nil
+		return nil, pemErr
 	}
 
-	decoded, err := decodeHexOrBase64(raw)
+	decoded, err := decodePrivateSeedEncoding(raw)
 	if err != nil {
 		return nil, fmt.Errorf("%w: decode ML-DSA-87 seed: %v", ErrInvalidMLDSA87Key, err)
 	}
@@ -397,7 +232,7 @@ func ParseVerifyingKey(input string) (VerifyingKey, error) {
 }
 
 // ParseVerifyingKeyInline parses a public verifying key strictly from inline PEM, hex, or base64
-// material without ever accessing the local filesystem.
+// material without touching the local filesystem.
 func ParseVerifyingKeyInline(raw string) (VerifyingKey, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -405,35 +240,11 @@ func ParseVerifyingKeyInline(raw string) (VerifyingKey, error) {
 	}
 
 	if strings.Contains(raw, "-----BEGIN") {
-		block, _ := pem.Decode([]byte(raw))
-		if block == nil {
-			return VerifyingKey{}, fmt.Errorf("%w: invalid PEM block for public key", ErrInvalidSignature)
-		}
-		if block.Type == "ML-DSA-87 PUBLIC KEY" {
-			pub, err := ParseMLDSA87PublicKeyBytes(block.Bytes)
-			if err != nil {
-				return VerifyingKey{}, err
-			}
-			return VerifyingKey{MLDSA87: pub}, nil
-		}
-		parsed, err := x509.ParsePKIXPublicKey(block.Bytes)
+		vk, err := kitpqc.ParseVerifyingKeyPEM([]byte(raw))
 		if err != nil {
-			return VerifyingKey{}, fmt.Errorf("parse PKIX public key: %w", err)
+			return VerifyingKey{}, err
 		}
-		switch pk := parsed.(type) {
-		case *mldsa.PublicKey:
-			if pk.Parameters() != mldsa.MLDSA87() {
-				return VerifyingKey{}, fmt.Errorf("%w: PKIX ML-DSA key is not ML-DSA-87", ErrInvalidMLDSA87Key)
-			}
-			return VerifyingKey{MLDSA87: pk}, nil
-		case ed25519.PublicKey:
-			if len(pk) != ed25519.PublicKeySize {
-				return VerifyingKey{}, fmt.Errorf("%w: invalid Ed25519 public key length %d", ErrInvalidSignature, len(pk))
-			}
-			return VerifyingKey{Ed25519: pk}, nil
-		default:
-			return VerifyingKey{}, fmt.Errorf("%w: unsupported PKIX public key type %T (expected ML-DSA-87 or legacy Ed25519)", ErrInvalidSignature, parsed)
-		}
+		return VerifyingKey{MLDSA87: vk.MLDSA87, Ed25519: vk.Ed25519}, nil
 	}
 
 	decoded, err := decodeHexOrBase64(raw)
@@ -457,33 +268,19 @@ func ParseVerifyingKeyInline(raw string) (VerifyingKey, error) {
 
 // SHA512Hex computes the lowercase 128-character hex SHA-512 digest of data.
 func SHA512Hex(data []byte) string {
-	sum := sha512.Sum512(data)
-	return hex.EncodeToString(sum[:])
+	return kitintegrity.HashBytes(data).SHA512
 }
 
 // DualBytesDigests computes both primary SHA-512 and external interop SHA-256 digests of data.
 func DualBytesDigests(data []byte) DualDigests {
-	s512 := sha512.Sum512(data)
-	// cbom:ignore-non-crypto reason="external CycloneDX/in-toto dual-digest interop alongside primary SHA-512"
-	s256 := sha256.Sum256(data)
-	return DualDigests{
-		SHA512: hex.EncodeToString(s512[:]),
-		SHA256: hex.EncodeToString(s256[:]),
-	}
+	return kitintegrity.HashBytes(data)
 }
 
-// HashReaderDual streams r once and computes paired SHA-512 and SHA-256 hex digests.
+// HashReaderDual streams r up to kit/integrity.DefaultMaxHashBytes (1 GiB) and computes
+// paired SHA-512 and SHA-256 hex digests.
 func HashReaderDual(r io.Reader) (DualDigests, error) {
-	h512 := sha512.New()
-	// cbom:ignore-non-crypto reason="external CycloneDX/in-toto dual-digest interop alongside primary SHA-512"
-	h256 := sha256.New()
-	if _, err := io.Copy(io.MultiWriter(h512, h256), r); err != nil {
-		return DualDigests{}, err
-	}
-	return DualDigests{
-		SHA512: hex.EncodeToString(h512.Sum(nil)),
-		SHA256: hex.EncodeToString(h256.Sum(nil)),
-	}, nil
+	d, _, err := kitintegrity.HashReader(r, 0)
+	return d, err
 }
 
 // HashFileDual computes paired SHA-512 and SHA-256 hex digests of a regular non-symlink file
@@ -492,134 +289,26 @@ func HashFileDual(path string) (DualDigests, error) {
 	if strings.TrimSpace(path) == "" {
 		return DualDigests{}, errors.New("artifact path cannot be empty")
 	}
-	cleaned := filepath.Clean(path)
-	lfi, err := os.Lstat(cleaned)
+	d, _, err := kitintegrity.HashFile(path, 0)
 	if err != nil {
-		return DualDigests{}, fmt.Errorf("stat artifact %q: %w", cleaned, err)
+		return DualDigests{}, mapFSConfineErr(err)
 	}
-	if lfi.Mode()&os.ModeSymlink != 0 {
-		return DualDigests{}, fmt.Errorf("%w: refusing to hash symlink artifact %q", ErrSymlinkViolation, cleaned)
-	}
-	if !lfi.Mode().IsRegular() {
-		return DualDigests{}, fmt.Errorf("artifact %q is not a regular file", cleaned)
-	}
-
-	dir := filepath.Dir(cleaned)
-	base := filepath.Base(cleaned)
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		return DualDigests{}, fmt.Errorf("open artifact parent %q: %w", dir, err)
-	}
-	defer root.Close()
-
-	rfi, err := root.Lstat(base)
-	if err != nil {
-		return DualDigests{}, fmt.Errorf("lstat artifact %q: %w", cleaned, err)
-	}
-	if rfi.Mode()&os.ModeSymlink != 0 {
-		return DualDigests{}, fmt.Errorf("%w: refusing to hash symlink artifact %q", ErrSymlinkViolation, cleaned)
-	}
-	if !rfi.Mode().IsRegular() {
-		return DualDigests{}, fmt.Errorf("artifact %q is not a regular file", cleaned)
-	}
-
-	f, err := root.Open(base)
-	if err != nil {
-		return DualDigests{}, fmt.Errorf("open artifact %q: %w", cleaned, err)
-	}
-	defer f.Close()
-
-	ffi, err := f.Stat()
-	if err != nil {
-		return DualDigests{}, fmt.Errorf("fstat artifact %q: %w", cleaned, err)
-	}
-	if !ffi.Mode().IsRegular() || !os.SameFile(rfi, ffi) {
-		return DualDigests{}, fmt.Errorf("%w: artifact %q changed during open", ErrSymlinkViolation, cleaned)
-	}
-
-	digests, err := HashReaderDual(f)
-	if err != nil {
-		return DualDigests{}, fmt.Errorf("hash artifact %q: %w", cleaned, err)
-	}
-	return digests, nil
+	return d, nil
 }
 
 // VerifyDigestSet performs fail-closed multi-digest AND verification against expected.
-// Every recognized digest present in digests ("sha512" and/or "sha256") MUST be well-formed
-// and constant-time equal to the corresponding expected digest.
-// Under strict mode (strict || IsCNSA2Strict()), a valid "sha512" digest MUST be present.
 func VerifyDigestSet(digests map[string]string, expected DualDigests, strict bool) error {
-	if len(digests) == 0 {
-		return fmt.Errorf("%w: empty digest set", ErrDigestMismatch)
+	err := kitintegrity.VerifyDigestSet(digests, expected, strict || IsCNSA2Strict())
+	if err == nil {
+		return nil
 	}
-
-	exp512 := strings.ToLower(strings.TrimSpace(expected.SHA512))
-	exp256 := strings.ToLower(strings.TrimSpace(expected.SHA256))
-	if exp512 != "" && !IsValidSHA512Hex(exp512) {
-		return fmt.Errorf("%w: expected sha512 is not a valid 128-char hex digest", ErrDigestMismatch)
+	if errors.Is(err, kitintegrity.ErrSHA512Required) {
+		return fmt.Errorf("%w: %w", ErrLegacyRejectedStrict, err)
 	}
-	if exp256 != "" && !IsValidSHA256Hex(exp256) {
-		return fmt.Errorf("%w: expected sha256 is not a valid 64-char hex digest", ErrDigestMismatch)
+	if errors.Is(err, kitintegrity.ErrDigestMismatch) {
+		return fmt.Errorf("%w: %w", ErrDigestMismatch, err)
 	}
-	if exp512 == "" && exp256 == "" {
-		return fmt.Errorf("%w: expected digests cannot be empty", ErrDigestMismatch)
-	}
-	enforceStrict := strict || IsCNSA2Strict()
-	if enforceStrict && exp512 == "" {
-		return fmt.Errorf("%w: expected sha512 required in CNSA 2.0 strict mode", ErrLegacyRejectedStrict)
-	}
-
-	var (
-		seen512    bool
-		seen256    bool
-		checked512 string
-		checked256 string
-	)
-
-	for k, v := range digests {
-		alg := strings.ToLower(strings.TrimSpace(k))
-		val := strings.ToLower(strings.TrimSpace(v))
-		switch alg {
-		case "sha512":
-			if seen512 && checked512 != val {
-				return fmt.Errorf("%w: conflicting duplicate sha512 digest entries", ErrDigestMismatch)
-			}
-			seen512 = true
-			checked512 = val
-			if !IsValidSHA512Hex(val) {
-				return fmt.Errorf("%w: malformed sha512 digest %q", ErrDigestMismatch, val)
-			}
-			if exp512 == "" {
-				return fmt.Errorf("%w: sha512 digest present but no expected sha512 available to verify it", ErrDigestMismatch)
-			}
-			if subtle.ConstantTimeCompare([]byte(val), []byte(exp512)) != 1 {
-				return fmt.Errorf("%w: sha512 digest %s != expected %s", ErrDigestMismatch, val, exp512)
-			}
-		case "sha256":
-			if seen256 && checked256 != val {
-				return fmt.Errorf("%w: conflicting duplicate sha256 digest entries", ErrDigestMismatch)
-			}
-			seen256 = true
-			checked256 = val
-			if !IsValidSHA256Hex(val) {
-				return fmt.Errorf("%w: malformed sha256 digest %q", ErrDigestMismatch, val)
-			}
-			if exp256 == "" {
-				return fmt.Errorf("%w: sha256 digest present but no expected sha256 available to verify it", ErrDigestMismatch)
-			}
-			if subtle.ConstantTimeCompare([]byte(val), []byte(exp256)) != 1 {
-				return fmt.Errorf("%w: sha256 digest %s != expected %s", ErrDigestMismatch, val, exp256)
-			}
-		}
-	}
-
-	if !seen512 && !seen256 {
-		return fmt.Errorf("%w: digest set contains neither sha512 nor sha256", ErrDigestMismatch)
-	}
-	if enforceStrict && !seen512 {
-		return fmt.Errorf("%w: sha512 digest required in CNSA 2.0 strict mode (sha256-only rejected)", ErrLegacyRejectedStrict)
-	}
-	return nil
+	return err
 }
 
 // ValidateDigestSetFormat verifies that digests contains at least one recognized digest
@@ -666,7 +355,7 @@ func ValidateDigestSetFormat(digests map[string]string) error {
 }
 
 // MatchesAnyDigest reports whether digests contains a well-formed sha512 or sha256 entry
-// that constant-time matches expected. Used to detect split-digest poisoning across multi-subject statements.
+// that constant-time matches expected.
 func MatchesAnyDigest(digests map[string]string, expected DualDigests) bool {
 	exp512 := strings.ToLower(strings.TrimSpace(expected.SHA512))
 	exp256 := strings.ToLower(strings.TrimSpace(expected.SHA256))
@@ -684,26 +373,33 @@ func MatchesAnyDigest(digests map[string]string, expected DualDigests) bool {
 }
 
 // IsValidSHA512Hex reports whether s is a valid 128-character lowercase hexadecimal digest.
-func IsValidSHA512Hex(s string) bool {
-	return isLowerHexLen(s, 128)
-}
+func IsValidSHA512Hex(s string) bool { return kitintegrity.IsValidSHA512Hex(s) }
 
 // IsValidSHA256Hex reports whether s is a valid 64-character lowercase hexadecimal digest.
-func IsValidSHA256Hex(s string) bool {
-	return isLowerHexLen(s, 64)
+func IsValidSHA256Hex(s string) bool { return kitintegrity.IsValidSHA256Hex(s) }
+
+func mapFSConfineErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, kitfsconfine.ErrSymlink) || errors.Is(err, kitfsconfine.ErrFileReplaced) || isSymlinkOpenErr(err) {
+		return fmt.Errorf("%w: %w", ErrSymlinkViolation, err)
+	}
+	if errors.Is(err, kitfsconfine.ErrPermTooOpen) {
+		return fmt.Errorf("%w: %w", ErrInsecureKeyPerms, err)
+	}
+	return err
 }
 
-func isLowerHexLen(s string, want int) bool {
-	if len(s) != want {
+func isSymlinkOpenErr(err error) bool {
+	if err == nil {
 		return false
 	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
-			return false
-		}
-	}
-	return true
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "too many levels of symbolic links") ||
+		strings.Contains(msg, "eloop") ||
+		strings.Contains(msg, "symlink") ||
+		strings.Contains(msg, "escapes from parent")
 }
 
 func readKeyFileStrict(path string, requirePrivatePerms bool) (string, error) {
@@ -714,64 +410,58 @@ func readKeyFileStrict(path string, requirePrivatePerms bool) (string, error) {
 	if strings.ContainsAny(trimmed, "\n\r\x00") {
 		return "", fmt.Errorf("invalid key file path %q", trimmed)
 	}
-	info, err := os.Lstat(trimmed)
+	var validateFI func(os.FileInfo) error
+	if requirePrivatePerms {
+		validateFI = func(fi os.FileInfo) error {
+			return kitfsconfine.CheckPermStrict(fi, 0o600)
+		}
+	}
+	buf, err := kitfsconfine.ReadConfinedRegularFileWithCheck(trimmed, maxKeyFileBytes, validateFI)
 	if err != nil {
-		return "", fmt.Errorf("stat key file %q: %w", trimmed, err)
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return "", fmt.Errorf("%w: refusing to load key material from symlink %q", ErrSymlinkViolation, trimmed)
-	}
-	if !info.Mode().IsRegular() {
-		return "", fmt.Errorf("key file %q is not a regular file", trimmed)
-	}
-
-	dir := filepath.Dir(trimmed)
-	base := filepath.Base(trimmed)
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		return "", fmt.Errorf("open key parent %q: %w", dir, err)
-	}
-	defer root.Close()
-
-	rfi, err := root.Lstat(base)
-	if err != nil {
-		return "", fmt.Errorf("lstat key file %q: %w", trimmed, err)
-	}
-	if rfi.Mode()&os.ModeSymlink != 0 {
-		return "", fmt.Errorf("%w: refusing to load key material from symlink %q", ErrSymlinkViolation, trimmed)
-	}
-	if !rfi.Mode().IsRegular() {
-		return "", fmt.Errorf("key file %q is not a regular file", trimmed)
-	}
-
-	f, err := root.Open(base)
-	if err != nil {
-		return "", fmt.Errorf("open key file %q: %w", trimmed, err)
-	}
-	defer f.Close()
-
-	ffi, err := f.Stat()
-	if err != nil {
-		return "", fmt.Errorf("fstat key file %q: %w", trimmed, err)
-	}
-	if !ffi.Mode().IsRegular() || !os.SameFile(rfi, ffi) {
-		return "", fmt.Errorf("%w: key file %q changed during open", ErrSymlinkViolation, trimmed)
-	}
-	if requirePrivatePerms && runtime.GOOS != "windows" && ffi.Mode().Perm()&0o077 != 0 {
-		return "", fmt.Errorf("%w: %s has mode %04o", ErrInsecureKeyPerms, trimmed, ffi.Mode().Perm())
-	}
-
-	buf, err := io.ReadAll(io.LimitReader(f, maxKeyFileBytes+1))
-	if err != nil {
-		return "", fmt.Errorf("read key file %q: %w", trimmed, err)
-	}
-	if len(buf) > maxKeyFileBytes {
-		return "", fmt.Errorf("key file %q exceeds %d bytes", trimmed, maxKeyFileBytes)
+		return "", mapFSConfineErr(err)
 	}
 	if requirePrivatePerms {
 		defer clear(buf)
 	}
 	return strings.TrimSpace(string(buf)), nil
+}
+
+func looksLikeExplicitFilePath(s string) bool {
+	if strings.Contains(s, "-----BEGIN") {
+		return false
+	}
+	if strings.HasPrefix(s, "/") || strings.HasPrefix(s, "./") || strings.HasPrefix(s, "../") || strings.HasPrefix(s, "~/") || strings.Contains(s, `\`) {
+		return true
+	}
+	if len(s) >= 2 && ((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z')) && s[1] == ':' {
+		return true
+	}
+	lower := strings.ToLower(s)
+	for _, ext := range []string{".pem", ".key", ".pub", ".seed", ".der", ".txt"} {
+		if strings.HasSuffix(lower, ext) {
+			return true
+		}
+	}
+	return false
+}
+
+func isValidInlineKeyMaterial(s string, requirePrivatePerms bool) bool {
+	if strings.Contains(s, "-----BEGIN") {
+		return true
+	}
+	if requirePrivatePerms {
+		b, err := decodePrivateSeedEncoding(s)
+		if err != nil {
+			return false
+		}
+		defer clear(b)
+		return len(b) == MLDSA87SeedSize
+	}
+	b, err := decodeHexOrBase64(s)
+	if err != nil {
+		return false
+	}
+	return len(b) == MLDSA87PublicKeySize || len(b) == ed25519.PublicKeySize
 }
 
 func resolveKeyMaterial(input string, requirePrivatePerms bool) (string, error) {
@@ -784,12 +474,46 @@ func resolveKeyMaterial(input string, requirePrivatePerms bool) (string, error) 
 			if info.Mode()&os.ModeSymlink != 0 {
 				return "", fmt.Errorf("%w: refusing to load key material from symlink %q", ErrSymlinkViolation, trimmed)
 			}
-			if !info.IsDir() {
-				return readKeyFileStrict(trimmed, requirePrivatePerms)
+			if info.IsDir() {
+				return "", fmt.Errorf("key path is a directory")
+			}
+			return readKeyFileStrict(trimmed, requirePrivatePerms)
+		} else {
+			if isValidInlineKeyMaterial(trimmed, requirePrivatePerms) {
+				return trimmed, nil
+			}
+			if looksLikeExplicitFilePath(trimmed) {
+				if requirePrivatePerms {
+					if errors.Is(err, os.ErrNotExist) {
+						return "", fmt.Errorf("private key file not found: %w", os.ErrNotExist)
+					}
+					return "", errors.New("failed to access private key file")
+				}
+				return "", fmt.Errorf("stat key file %q: %w", trimmed, err)
+			}
+			if requirePrivatePerms {
+				return "", fmt.Errorf("%w: invalid private key material or missing key file", ErrInvalidMLDSA87Key)
 			}
 		}
 	}
 	return trimmed, nil
+}
+
+func decodePrivateSeedEncoding(s string) ([]byte, error) {
+	if len(s) == MLDSA87SeedSize*2 {
+		if b, err := hex.DecodeString(s); err == nil {
+			return b, nil
+		}
+	}
+	if len(s) == 44 && strings.HasSuffix(s, "=") {
+		if b, err := base64.StdEncoding.Strict().DecodeString(s); err == nil && len(b) == MLDSA87SeedSize {
+			return b, nil
+		}
+		if b, err := base64.URLEncoding.Strict().DecodeString(s); err == nil && len(b) == MLDSA87SeedSize {
+			return b, nil
+		}
+	}
+	return nil, errors.New("expected 64-char hex or padded 44-char base64 32-byte seed")
 }
 
 func decodeHexOrBase64(s string) ([]byte, error) {
@@ -799,16 +523,7 @@ func decodeHexOrBase64(s string) ([]byte, error) {
 	return DecodeBase64Flexible(s)
 }
 
-// DecodeBase64Flexible decodes standard, raw standard, URL, or raw URL base64 strings.
+// DecodeBase64Flexible decodes strict standard, raw standard, URL, or raw URL base64 strings.
 func DecodeBase64Flexible(s string) ([]byte, error) {
-	if b, err := base64.StdEncoding.DecodeString(s); err == nil {
-		return b, nil
-	}
-	if b, err := base64.RawStdEncoding.DecodeString(s); err == nil {
-		return b, nil
-	}
-	if b, err := base64.URLEncoding.DecodeString(s); err == nil {
-		return b, nil
-	}
-	return base64.RawURLEncoding.DecodeString(s)
+	return kitpqc.DecodeBase64Flexible(s)
 }

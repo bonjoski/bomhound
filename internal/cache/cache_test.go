@@ -269,3 +269,20 @@ func TestCacheDirStore_RefusesSymlink(t *testing.T) {
 	}
 	_ = time.Second
 }
+
+func TestCacheLockingWindowsSupported(t *testing.T) {
+	dir := t.TempDir()
+	cachePath := filepath.Join(dir, "cache.json")
+	c := New()
+	c.SetCopyright("pkg:golang/example.org/a@v1.0.0", "Copyright 2026 Example")
+	if err := c.Save(cachePath); err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+	loaded := New()
+	if err := loaded.Load(cachePath); err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if got, ok := loaded.GetCopyright("pkg:golang/example.org/a@v1.0.0"); !ok || got != "Copyright 2026 Example" {
+		t.Fatalf("unexpected loaded copyright: %q, %v", got, ok)
+	}
+}

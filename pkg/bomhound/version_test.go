@@ -34,3 +34,16 @@ func TestVersion(t *testing.T) {
 		t.Errorf("Unexpected FormattedVersion with commit only: %s", onlyCommit)
 	}
 }
+
+func TestFormattedVersionBuildInfoFallback(t *testing.T) {
+	origCommit, origDate := GitCommit, BuildDate
+	defer func() {
+		GitCommit, BuildDate = origCommit, origDate
+	}()
+	GitCommit = "none"
+	BuildDate = "unknown"
+	got := FormattedVersion()
+	if !strings.HasPrefix(got, "v0.6.0") {
+		t.Fatalf("expected FormattedVersion to start with v0.6.0, got %q", got)
+	}
+}

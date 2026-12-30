@@ -5,10 +5,12 @@ import (
 	"crypto/sha512"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -139,8 +141,8 @@ func (c *Cache) ensureMapsLocked() {
 	}
 }
 
-// Save atomically writes the cache to a JSON file using cross-process syscall.Flock
-// and a read-merge-write strategy to prevent lost-update races across concurrent processes.
+// Save atomically writes the cache to a JSON file using an os.OpenRoot-confined
+// cross-process advisory file lock and a read-merge-write strategy to prevent lost-update races.
 func (c *Cache) Save(path string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -158,12 +160,30 @@ func (c *Cache) Save(path string) error {
 		return fmt.Errorf("refusing to write cache through symlink: %s", path)
 	}
 
-	// Acquire cross-process advisory file lock across the entire read-merge-write-rename window.
-	lockPath := path + ".lock"
-	if lfi, err := os.Lstat(lockPath); err == nil && lfi.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("refusing to open symlinked cache lock file: %s", lockPath)
+	// Acquire cross-process advisory file lock inside os.OpenRoot without mutating existing parent directory modes.
+	lockDir := dir
+	if lockDir == "" {
+		lockDir = "."
 	}
-	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
+	lockRoot, err := os.OpenRoot(lockDir)
+	if err != nil {
+		return fmt.Errorf("opening cache lock parent: %w", err)
+	}
+	defer func() { _ = lockRoot.Close() }()
+
+	lockBase := filepath.Base(path) + ".lock"
+	var lf *os.File
+	// Retry transient ENOENT from concurrent Darwin APFS openat(O_CREAT|O_NOFOLLOW) races.
+	for attempt := 0; attempt < 8; attempt++ {
+		if lfi, lErr := lockRoot.Lstat(lockBase); lErr == nil && lfi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to open symlinked cache lock file: %s", path+".lock")
+		}
+		lf, err = lockRoot.OpenFile(lockBase, os.O_CREATE|os.O_RDWR, 0600)
+		if err == nil || !errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		runtime.Gosched()
+	}
 	if err != nil {
 		return fmt.Errorf("opening cache lock file: %w", err)
 	}
@@ -173,9 +193,7 @@ func (c *Cache) Save(path string) error {
 		return fmt.Errorf("acquiring cache flock: %w", err)
 	}
 	defer func() {
-		if unErr := unlockFile(lf); unErr != nil {
-			return
-		}
+		_ = unlockFile(lf)
 	}()
 
 	// 1. Read existing on-disk state under lock to merge external changes
@@ -498,18 +516,33 @@ func (c *Cache) writeDirEntry(purl string, update dirEntry) error {
 	hash := c.hashKey(purl)
 	name := hash + ".json"
 
-	// Acquire cross-process advisory lock on entries/.dir.lock inside os.OpenRoot.
-	lf, lerr := eroot.OpenFile(".dir.lock", os.O_CREATE|os.O_RDWR, 0600)
-	if lerr == nil {
-		if flErr := lockFile(lf); flErr == nil {
-			defer func() {
-				_ = unlockFile(lf)
-				_ = lf.Close()
-			}()
-		} else {
-			_ = lf.Close()
+	// Acquire cross-process advisory lock on entries/.dir.lock inside os.OpenRoot (fail closed on error).
+	var (
+		lf   *os.File
+		lerr error
+	)
+	// Retry transient ENOENT from concurrent Darwin APFS openat(O_CREAT|O_NOFOLLOW) races.
+	for attempt := 0; attempt < 8; attempt++ {
+		if lfi, sErr := eroot.Lstat(".dir.lock"); sErr == nil && lfi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing symlinked cache directory lock")
 		}
+		lf, lerr = eroot.OpenFile(".dir.lock", os.O_CREATE|os.O_RDWR, 0600)
+		if lerr == nil || !errors.Is(lerr, os.ErrNotExist) {
+			break
+		}
+		runtime.Gosched()
 	}
+	if lerr != nil {
+		return fmt.Errorf("opening cache directory lock: %w", lerr)
+	}
+	if flErr := lockFile(lf); flErr != nil {
+		_ = lf.Close()
+		return fmt.Errorf("acquiring cache directory lock: %w", flErr)
+	}
+	defer func() {
+		_ = unlockFile(lf)
+		_ = lf.Close()
+	}()
 
 	// Merge any existing fields for this PURL so ResolvedPURL/Copyright/License/Negative
 	// updates never overwrite sibling attributes stored under the same key hash.

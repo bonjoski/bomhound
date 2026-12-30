@@ -201,3 +201,36 @@ func TestHeadlessConcurrency_N8NoPrompts(t *testing.T) {
 		t.Fatalf("N=8 concurrent renders exceeded 500ms budget: %v", elapsed)
 	}
 }
+
+func TestFixForwardRenderEmptyCodeAndExplainGating(t *testing.T) {
+	var emptyCodeBuf bytes.Buffer
+	e := &FixForwardError{
+		Tool:        "bomhound",
+		Code:        "",
+		Summary:     "Failed",
+		DeepWhy:     "Details",
+		ExitCode:    1,
+	}
+	if err := e.Render(&emptyCodeBuf, false, false); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(emptyCodeBuf.String(), "bomhound explain ") {
+		t.Fatalf("empty Code must not emit dangling explain command: %q", emptyCodeBuf.String())
+	}
+
+	var usageBuf bytes.Buffer
+	usage := &FixForwardError{
+		Tool:        "bomhound",
+		Code:        "BOMHOUND_USAGE",
+		Summary:     "Bad flag",
+		WhyOneLiner: "Check flags",
+		DeepWhy:     "Deep",
+		ExitCode:    2,
+	}
+	if err := usage.Render(&usageBuf, false, false); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(usageBuf.String(), "explain") {
+		t.Fatalf("usage error (exit 2) must suppress explain hint: %q", usageBuf.String())
+	}
+}

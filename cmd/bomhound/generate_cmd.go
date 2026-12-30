@@ -20,6 +20,7 @@ import (
 	cdx "github.com/CycloneDX/cyclonedx-go"
 	"github.com/bonjoski/bomhound/internal/parser"
 	"github.com/bonjoski/bomhound/pkg/aibom"
+	kitproc "github.com/bonjoski/kit/proc"
 )
 
 const (
@@ -491,11 +492,17 @@ func runSyftGenerate(syftPath, target string, timeout time.Duration, offline boo
 	defer cancel()
 
 	// Never invoke a shell; isolate CWD .syft.yaml via neutral config and terminate args before target.
-	cmd := exec.CommandContext(ctx, syftPath, "-q", "-o", "cyclonedx-json", "-c", neutralCfg, "--", target)
-	cmd.Env = buildSafeSyftEnv(os.Getenv, offline)
+	cmd, err := kitproc.Command(ctx, syftPath, []string{"-q", "-o", "cyclonedx-json", "-c", neutralCfg, "--", target}, kitproc.Options{
+		EnvAllowlist: []string{},
+		ExtraEnv:     buildSafeSyftEnv(os.Getenv, offline),
+		WaitDelay:    250 * time.Millisecond,
+		Setpgid:      true,
+	})
+	if err != nil {
+		return nil, "BOMHOUND_SYFT_FAILED", fmt.Sprintf("failed to configure syft command: %v", err)
+	}
+	setKillGroupCancel(cmd)
 	cmd.Stdin = nil // keep stdin exclusive for bomhound --token-stdin
-	cmd.WaitDelay = 250 * time.Millisecond
-	configureSyftCmdProcessGroup(cmd)
 
 	stdoutBuf := newBoundedBuffer(maxOutputBytes, cancel)
 	stderrBuf := newBoundedBuffer(maxSyftStderrBytes, nil)

@@ -10,6 +10,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	kitsafehttp "github.com/bonjoski/kit/safehttp"
 )
 
 var (
@@ -21,72 +23,19 @@ var (
 	ErrInsecureRedirectScheme = errors.New("redirect to non-HTTPS scheme prohibited")
 )
 
-var blockedPrefixes = []netip.Prefix{
-	netip.MustParsePrefix("0.0.0.0/8"),      // IPv4 "This" network (RFC 1122)
-	netip.MustParsePrefix("10.0.0.0/8"),     // IPv4 Private (RFC 1918)
-	netip.MustParsePrefix("100.64.0.0/10"),  // CGNAT / Tailscale / Alibaba Cloud IMDS (RFC 6598)
-	netip.MustParsePrefix("127.0.0.0/8"),    // IPv4 Loopback
-	netip.MustParsePrefix("169.254.0.0/16"), // IPv4 Link-Local & Cloud Metadata (RFC 3927)
-	netip.MustParsePrefix("172.16.0.0/12"),  // IPv4 Private (RFC 1918)
-	netip.MustParsePrefix("192.0.0.0/24"),   // IETF Protocol Assignments
-	netip.MustParsePrefix("192.168.0.0/16"), // IPv4 Private (RFC 1918)
-	netip.MustParsePrefix("198.18.0.0/15"),  // Network Interconnect Device Benchmarking (RFC 2544)
-	netip.MustParsePrefix("224.0.0.0/4"),    // IPv4 Multicast
-	netip.MustParsePrefix("240.0.0.0/4"),    // IPv4 Reserved / Limited Broadcast
-	netip.MustParsePrefix("::/128"),         // IPv6 Unspecified
-	netip.MustParsePrefix("::1/128"),        // IPv6 Loopback
-	netip.MustParsePrefix("64:ff9b::/96"),   // IPv4/IPv6 NAT64 Translation (RFC 6052)
-	netip.MustParsePrefix("64:ff9b:1::/48"), // Local-Use NAT64 (RFC 8215)
-	netip.MustParsePrefix("100::/64"),       // IPv6 Discard-Only Prefix (RFC 6666)
-	netip.MustParsePrefix("2001::/32"),      // Teredo Tunneling (RFC 4380)
-	netip.MustParsePrefix("2002::/16"),      // 6to4 Tunneling (RFC 3056)
-	netip.MustParsePrefix("fc00::/7"),       // IPv6 Unique Local Address (ULA, RFC 4193)
-	netip.MustParsePrefix("fe80::/10"),      // IPv6 Link-Local
-	netip.MustParsePrefix("ff00::/8"),       // IPv6 Multicast
-}
-
 // lookupIP can be overridden in tests.
 var lookupIP = func(ctx context.Context, network, host string) ([]net.IP, error) {
 	return net.DefaultResolver.LookupIP(ctx, network, host)
 }
 
-// IsBlockedAddr returns true if the netip.Addr is invalid, non-global-unicast, loopback,
-// private, link-local, multicast, CGNAT/IMDS, benchmarking, or in an IPv6 transition range.
+// IsBlockedAddr delegates to github.com/bonjoski/kit/safehttp.IsBlockedAddr.
 func IsBlockedAddr(addr netip.Addr) bool {
-	if !addr.IsValid() {
-		return true
-	}
-	addr = addr.Unmap()
-
-	if !addr.IsGlobalUnicast() ||
-		addr.IsLoopback() ||
-		addr.IsPrivate() ||
-		addr.IsLinkLocalUnicast() ||
-		addr.IsLinkLocalMulticast() ||
-		addr.IsMulticast() ||
-		addr.IsUnspecified() {
-		return true
-	}
-
-	for _, p := range blockedPrefixes {
-		if p.Contains(addr) {
-			return true
-		}
-	}
-	return false
+	return kitsafehttp.IsBlockedAddr(addr)
 }
 
-// IsBlockedIP returns true if the IP falls within loopback, private, link-local,
-// cloud metadata, CGNAT, NAT64/6to4/Teredo, or multicast ranges.
+// IsBlockedIP delegates to github.com/bonjoski/kit/safehttp.IsBlockedIP.
 func IsBlockedIP(ip net.IP) bool {
-	if len(ip) == 0 {
-		return true
-	}
-	addr, ok := netip.AddrFromSlice(ip)
-	if !ok {
-		return true
-	}
-	return IsBlockedAddr(addr)
+	return kitsafehttp.IsBlockedIP(ip)
 }
 
 func parseHostAddr(host string) (netip.Addr, bool) {
@@ -101,23 +50,14 @@ func parseHostAddr(host string) (netip.Addr, bool) {
 	return netip.Addr{}, false
 }
 
-// SafeControl is a net.Dialer Control function that checks if the socket's
-// destination IP address is blocked before establishing the connection.
+// SafeControl delegates socket destination validation to github.com/bonjoski/kit/safehttp.SafeControl.
 func SafeControl(network, address string, c syscall.RawConn) error {
-	host, _, err := net.SplitHostPort(address)
-	if err != nil {
-		return fmt.Errorf("invalid destination address %q: %w", address, err)
+	if err := kitsafehttp.SafeControl(network, address, c); err != nil {
+		if errors.Is(err, kitsafehttp.ErrBlockedIP) {
+			return fmt.Errorf("%w: %w", ErrBlockedIP, err)
+		}
+		return err
 	}
-
-	addr, ok := parseHostAddr(host)
-	if !ok {
-		return fmt.Errorf("invalid destination IP %q", host)
-	}
-
-	if IsBlockedAddr(addr) {
-		return fmt.Errorf("%w: %s", ErrBlockedIP, addr.Unmap())
-	}
-
 	return nil
 }
 

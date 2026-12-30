@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -466,5 +467,22 @@ func TestGenerateSyftOutputTooLarge(t *testing.T) {
 	_, errCode, errMsg := runSyftGenerate(fakeSyft, ".", 5*time.Second, true, 64)
 	if errCode != "BOMHOUND_SYFT_OUTPUT_TOO_LARGE" {
 		t.Fatalf("expected BOMHOUND_SYFT_OUTPUT_TOO_LARGE, got code=%q msg=%q", errCode, errMsg)
+	}
+}
+
+func TestRunSyftGenerateKillsGrandchildOnCancel(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX trap test")
+	}
+	dir := t.TempDir()
+	fakeSyft := writeFakeSyft(t, dir, "trap '' TERM\n(trap '' TERM; sleep 30) &\nwait")
+
+	start := time.Now()
+	_, errCode, _ := runSyftGenerate(fakeSyft, ".", 120*time.Millisecond, true, 1<<20)
+	if errCode != "BOMHOUND_SYFT_TIMEOUT" {
+		t.Fatalf("expected BOMHOUND_SYFT_TIMEOUT, got %q", errCode)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("SIGTERM-resistant syft grandchild delayed exit beyond 2s: %v", elapsed)
 	}
 }

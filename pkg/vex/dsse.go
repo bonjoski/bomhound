@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	kitdsse "github.com/bonjoski/kit/dsse"
 	"github.com/bonjoski/bomhound/pkg/pqc"
 )
 
@@ -95,14 +96,9 @@ type VerifyVEXOptions struct {
 	CNSA2Strict     bool             // Reject legacy Ed25519 signatures and SHA-256-only subjects
 }
 
-// ComputePAE constructs the DSSEv1 Pre-Authentication Encoding byte slice:
-// "DSSEv1 " + len(payloadType) + " " + payloadType + " " + len(payload) + " " + payload
+// ComputePAE constructs the DSSEv1 Pre-Authentication Encoding byte slice via github.com/bonjoski/kit/dsse.
 func ComputePAE(payloadType string, payload []byte) []byte {
-	prefix := fmt.Sprintf("DSSEv1 %d %s %d ", len(payloadType), payloadType, len(payload))
-	out := make([]byte, len(prefix)+len(payload))
-	copy(out, prefix)
-	copy(out[len(prefix):], payload)
-	return out
+	return kitdsse.ComputePAE(payloadType, payload)
 }
 
 // KeyIDForPublicKey computes a deterministic 128-bit lowercase hex SHA-512 key identifier.
