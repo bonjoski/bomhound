@@ -4,7 +4,7 @@ go 1.27.5
 
 require (
 	github.com/CycloneDX/cyclonedx-go v0.12.0
-	github.com/bonjoski/kit v0.1.2
+	github.com/bonjoski/kit v0.1.3
 	github.com/google/go-github/v66 v66.0.0
 	github.com/package-url/packageurl-go v0.1.7
 	golang.org/x/mod v0.42.0

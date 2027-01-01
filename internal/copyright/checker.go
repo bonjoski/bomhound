@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/bonjoski/bomhound/internal/safehttp"
+	"github.com/bonjoski/kit/redact"
 	"github.com/google/go-github/v66/github"
 	"github.com/package-url/packageurl-go"
 )
@@ -32,16 +33,16 @@ var (
 // authPinningTransport ensures Bearer tokens are only transmitted to api.github.com over HTTPS.
 type authPinningTransport struct {
 	base  http.RoundTripper
-	token string
+	token redact.Secret[string]
 }
 
 func (t *authPinningTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	cloned := req.Clone(req.Context())
-	if t.token != "" &&
+	if !t.token.IsEmpty() &&
 		cloned.URL != nil &&
 		strings.EqualFold(cloned.URL.Scheme, "https") &&
 		strings.EqualFold(cloned.URL.Hostname(), "api.github.com") {
-		cloned.Header.Set("Authorization", "Bearer "+t.token)
+		cloned.Header.Set("Authorization", "Bearer "+t.token.Reveal())
 	} else {
 		cloned.Header.Del("Authorization")
 	}
@@ -64,7 +65,7 @@ func NewFinder(token string) *Finder {
 		}
 		httpClient.Transport = &authPinningTransport{
 			base:  baseRT,
-			token: trimmedToken,
+			token: redact.NewSecret(trimmedToken),
 		}
 	}
 	return &Finder{client: github.NewClient(httpClient)}

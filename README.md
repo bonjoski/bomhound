@@ -76,9 +76,10 @@ bomhound --in-place testdata/sample-sbom.cdx.json
 ```
 
 ### 2. UNIX Pipe Workflow
-Stream an SBOM through `stdin` and write enriched output to `stdout` (`--json` parse errors go strictly to `stderr`):
+Stream an SBOM through `stdin` and write enriched output to `stdout` (`--json` parse errors and structured `slog` logs go strictly to `stderr`; `--log-format=json|text` defaults to `text` for CLI compatibility, and `--log-level=debug|info|warn|error` defaults to `info`):
 ```bash
 cat testdata/sample-sbom.cdx.json | bomhound - > enriched-sbom.cdx.json
+cat testdata/sample-sbom.cdx.json | bomhound --log-format=json --log-level=warn - > enriched-sbom.cdx.json
 ```
 
 ### 3. CI Gate Mode

@@ -30,9 +30,9 @@ import (
 
 func main() {
 	// Direct slog output to Stderr so Stdout can be reserved exclusively for clean SBOM streams
-	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
-		Level: slog.LevelInfo,
-	})))
+	if logger, err := configureLogger("text", "info", os.Stderr); err == nil {
+		slog.SetDefault(logger)
+	}
 
 	os.Exit(runCLI(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
@@ -79,6 +79,20 @@ Flags:`)
 }
 
 func runCLI(cliArgs []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	lf, cliArgs, logErr := extractLogFlags(cliArgs)
+	if logErr != nil {
+		_, _ = fmt.Fprintf(stderr, "Error: %v\n", logErr)
+		return 2
+	}
+	if lf.formatSet || lf.levelSet {
+		logger, err := configureLoggerFromFlags(lf, stderr)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "Error: %v\n", err)
+			return 2
+		}
+		slog.SetDefault(logger)
+	}
+
 	if preCode := startupPolicyPreflight(cliArgs, stderr); preCode != 0 {
 		return preCode
 	}

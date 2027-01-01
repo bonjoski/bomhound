@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bonjoski/kit/redact"
 	"github.com/google/go-github/v66/github"
 )
 
@@ -156,7 +157,7 @@ func TestAdversarial_BMH01_EncodedPURLTraversalAndTokenPinning(t *testing.T) {
 		capturedAuth = req.Header.Get("Authorization")
 		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
 	})
-	tr := &authPinningTransport{base: roundTripFunc, token: "ghp_super_secret_token"}
+	tr := &authPinningTransport{base: roundTripFunc, token: redact.NewSecret("ghp_super_secret_token")}
 
 	evilReq, _ := http.NewRequest("GET", "https://evil.example.com/repos/a/b/license", nil)
 	_, _ = tr.RoundTrip(evilReq)
