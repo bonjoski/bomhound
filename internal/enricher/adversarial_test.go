@@ -7,6 +7,7 @@ import (
 	"os"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	cdx "github.com/CycloneDX/cyclonedx-go"
@@ -91,30 +92,32 @@ func TestAdversarial_ContextCancellationUnderHeavyLoad(t *testing.T) {
 	c := cache.New()
 	e := NewEnricher(finder, resolver, 10, c, config.DefaultConfig())
 
-	ctx, cancel := context.WithCancel(context.Background())
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
 
-	// Cancel context shortly after dispatching
-	go func() {
-		time.Sleep(20 * time.Millisecond)
-		cancel()
-	}()
+		// Cancel context shortly after dispatching
+		go func() {
+			time.Sleep(20 * time.Millisecond)
+			cancel()
+		}()
 
-	start := time.Now()
-	_, err = e.Enrich(ctx, tmpInput.Name(), outputPath)
-	elapsed := time.Since(start)
+		start := time.Now()
+		_, err = e.Enrich(ctx, tmpInput.Name(), outputPath)
+		elapsed := time.Since(start)
 
-	if err == nil {
-		t.Fatalf("Expected context cancellation error, got nil")
-	}
+		if err == nil {
+			t.Fatalf("Expected context cancellation error, got nil")
+		}
 
-	if !errors.Is(err, context.Canceled) {
-		t.Errorf("Expected context.Canceled, got: %v", err)
-	}
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("Expected context.Canceled, got: %v", err)
+		}
 
-	// Must terminate promptly (under 200ms) despite 500 slow components
-	if elapsed > 300*time.Millisecond {
-		t.Errorf("Context cancellation took too long: %v", elapsed)
-	}
+		// Must terminate promptly (under 200ms) despite 500 slow components
+		if elapsed > 300*time.Millisecond {
+			t.Errorf("Context cancellation took too long: %v", elapsed)
+		}
+	})
 }
 
 // TestAdversarial_CircuitBreakerErrorPropagation verifies that when GitHub rate limit

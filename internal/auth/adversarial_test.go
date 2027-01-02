@@ -167,6 +167,7 @@ func TestHelperProcessHang(t *testing.T) {
 	if os.Getenv("GO_WANT_HELPER_PROCESS_HANG") != "1" {
 		return
 	}
+	// Real OS subprocess hang helper for cancellation test.
 	time.Sleep(5 * time.Second)
 	os.Exit(0)
 }
